@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""
+Evaluation harness: score adapter checkpoints against ground-truth VST notes.
+
+For every (piano, velocity, source note, target note) it renders the target with
+each system and compares the result with the real VST recording of that note:
+
+    codec_ceiling   ground-truth target -> DAC encode/decode. The best any adapter
+                    working in DAC latent space can sound. If this fails your bar,
+                    the representation is the problem, not the adapter.
+    resample        the source played faster/slower (a plain sampler). The
+                    non-neural baseline the adapter has to beat.
+    model:<name>    one entry per --checkpoint.
+
+Inputs mirror training: the first --context seconds (4 s, as in
+prepare_vst_piano.py) are peak-normalised to 0.95, DAC-encoded, and the latent is
+cropped to --duration (2 s = 172 frames). Every output is scaled back by the
+inverse of its input gain, so `level_err_db` is the true loudness error vs the raw
+WAV. All other metrics are level-matched first (see src/eval/metrics.py).
+
+Outputs in --out-dir:
+    per_item.csv    every metric for every item and system
+    summary.md      tables by system, target register and interval size (also printed)
+    summary.json    the same numbers, for diffing runs
+    listen/         level-matched WAVs of a fixed note set, ground truth next to every system
+
+Usage:
+    # held-out-piano checkpoint (pianos read from its split manifest):
+    python scripts/evaluate_adapter.py \
+        --checkpoint checkpoints/dac_adapter_lopo_german_concert/best_model.pt
+
+    # compare checkpoints on chosen pianos:
+    python scripts/evaluate_adapter.py \
+        --checkpoint checkpoints/dac_adapter/best_model.pt checkpoints/dac_adapter/checkpoint_epoch_49.pt \
+        --pianos Jazz_Player_for_salmon --velocities 80
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import soundfile as sf
+import torch
+import yaml
+from tqdm import tqdm
+
+project_root = Path(__file__).parent.parent
+sys.path.insert(0, str(project_root))
+
+from src.eval.baselines import resample_pitch_shift
+from src.eval.metrics import compare, level_match
+from src.models.conditioned_dac import load_pretrained_dac
+from src.models.dac_pitch_adapter import DACPitchAdapter
+
+SR = 44100
+DAC_HOP = 512
+NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+REGISTERS = [('low 21-47', 21, 47), ('mid 48-71', 48, 71), ('high 72-108', 72, 108)]
+INTERVALS = [('0', 0, 0), ('1-2', 1, 2), ('3-7', 3, 7), ('8-12', 8, 12), ('13-24', 13, 24), ('25+', 25, 200)]
+HEADLINE = ['pitch_abs_cents', 'wrong_note', 'octave_error', 'mrstft', 'hf_ratio_err_db',
+            'centroid_err_cents', 'envelope_err_db', 'decay_rate_err_db_s', 'level_err_db']
+
+
+def midi_name(m):
+    return f'{NOTE_NAMES[m % 12]}{m // 12 - 1}'
+
+
+def midi_hz(m):
+    return 440.0 * 2 ** ((m - 69) / 12)
+
+
+def band(value, bands):
+    for name, lo, hi in bands:
+        if lo <= value <= hi:
+            return name
+    return '?'
+
+
+def get_device(arg):
+    if arg:
+        return arg
+    if torch.cuda.is_available():
+        return 'cuda'
+    if torch.backends.mps.is_available():
+        return 'mps'
+    return 'cpu'
+
+
+# ---------------------------------------------------------------------------
+# data
+# ---------------------------------------------------------------------------
+
+class RawNotes:
+    """Ground-truth VST WAVs: {raw_dir}/{piano}/{piano}_{Note}_{midi:03d}_v{vel:03d}.wav"""
+
+    def __init__(self, raw_dir):
+        self.raw_dir = Path(raw_dir)
+        self._cache = {}
+
+    def pianos(self):
+        return sorted(p.name for p in self.raw_dir.iterdir() if p.is_dir())
+
+    def get(self, piano, midi, vel):
+        key = (piano, midi, vel)
+        if key not in self._cache:
+            hits = sorted((self.raw_dir / piano).glob(f'*_{midi:03d}_v{vel:03d}.wav'))
+            if not hits:
+                self._cache[key] = None
+            else:
+                x, sr = sf.read(str(hits[0]), always_2d=True)
+                x = x.mean(axis=1)
+                if sr != SR:
+                    import librosa
+                    x = librosa.resample(x, orig_sr=sr, target_sr=SR)
+                self._cache[key] = x.astype(np.float64)
+        return self._cache[key]
+
+
+def fit(x, n):
+    return x[:n] if len(x) >= n else np.pad(x, (0, n - len(x)))
+
+
+# ---------------------------------------------------------------------------
+# systems
+# ---------------------------------------------------------------------------
+
+class Codec:
+    def __init__(self, dac, device, context_s, crop_frames):
+        self.dac, self.device = dac, device
+        self.context = int(context_s * SR)
+        self.crop_frames = crop_frames
+
+    @torch.no_grad()
+    def encode(self, x):
+        """Training-style input: first `context` s, peak-normalised -> (latent crop, gain)."""
+        x = fit(x, self.context)
+        peak = np.abs(x).max()
+        gain = 0.95 / peak if peak > 0 else 1.0
+        audio = torch.from_numpy(x * gain).float().view(1, 1, -1).to(self.device)
+        z, *_ = self.dac.encode(audio)
+        return z[:, :, :self.crop_frames], gain
+
+    @torch.no_grad()
+    def decode(self, z):
+        return self.dac.decode(z)[:, 0].float().cpu().numpy().astype(np.float64)   # [B, N]
+
+
+def load_adapter(path, dac, device, fallback_cfg):
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    cfg = ckpt.get('config') or fallback_cfg
+    m = cfg['model']
+    adapter = DACPitchAdapter(dac, inner_dim=m['inner_dim'], num_residual_blocks=m['num_residual_blocks'],
+                              pitch_embed_dim=m['pitch_embed_dim'], dac_latent_dim=m['dac_latent_dim']).to(device)
+    adapter.stripper.load_state_dict(ckpt['adapter_state_dict'])
+    adapter.injector.load_state_dict(ckpt['injector_state_dict'])
+    adapter.eval()
+    return adapter, cfg, ckpt.get('epoch', '?')
+
+
+def train_pianos_of(cfg, all_pianos):
+    """Which pianos the checkpoint was trained on (all of them, unless it used a split)."""
+    split_file = (cfg.get('data') or {}).get('split_file')
+    if split_file and (project_root / split_file).exists():
+        split = json.loads((project_root / split_file).read_text())
+        return set(split['train_pianos']), split
+    return set(all_pianos), None
+
+
+# ---------------------------------------------------------------------------
+# reporting
+# ---------------------------------------------------------------------------
+
+def summarise(df):
+    df = df.copy()
+    df['pitch_abs_cents'] = df['pitch_offset_cents'].abs()
+    df['wrong_note'] = (df['pitch_abs_cents'] > 50).astype(float)
+    df.loc[df['pitch_offset_cents'].isna(), 'wrong_note'] = np.nan
+
+    def table(by):
+        g = df.groupby(by, sort=False)[HEADLINE]
+        t = g.mean()
+        t.insert(0, 'n', g.size())
+        return t
+
+    order = {name: i for i, (name, *_r) in enumerate(REGISTERS + INTERVALS)}
+    by_sys = table(['system'])
+    by_reg = table(['system', 'register']).sort_index(level=1, key=lambda s: s.map(order), sort_remaining=False)
+    by_int = table(['system', 'interval']).sort_index(level=1, key=lambda s: s.map(order), sort_remaining=False)
+    by_reg = by_reg.sort_index(level=0, sort_remaining=False)
+    by_int = by_int.sort_index(level=0, sort_remaining=False)
+    return by_sys, by_reg, by_int
+
+
+def to_md(t):
+    t = t.reset_index()
+    cols = list(t.columns)
+    lines = ['| ' + ' | '.join(cols) + ' |', '|' + '---|' * len(cols)]
+    for _, row in t.iterrows():
+        cells = []
+        for c in cols:
+            v = row[c]
+            if isinstance(v, float):
+                cells.append('-' if np.isnan(v) else (f'{v:.0%}' if c in ('wrong_note', 'octave_error') else f'{v:.2f}'))
+            else:
+                cells.append(str(v))
+        lines.append('| ' + ' | '.join(cells) + ' |')
+    return '\n'.join(lines)
+
+
+LEGEND = """Metrics (mean; lower |value| is better). All but level_err_db are level-matched first.
+- pitch_abs_cents: |tuning error| vs the real note.  wrong_note: share > 50 cents off.  octave_error: pYIN f0 > 600 cents off.
+- mrstft: multi-resolution STFT distance.  hf_ratio_err_db: energy share above 4 kHz (negative = duller / low-pass blur).
+- centroid_err_cents: brightness error.  envelope_err_db: attack/decay envelope error.
+- decay_rate_err_db_s: decay slope error (positive = rings too long, e.g. buzz).  level_err_db: loudness vs the raw WAV.
+codec_ceiling = DAC round trip of the real target (the best a DAC-latent adapter can do). resample = naive sampler stretch."""
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+def parse_args():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--checkpoint', nargs='*', default=[], help='Adapter checkpoint(s) to score')
+    ap.add_argument('--config', default='config/dac_adapter_config.yaml',
+                    help='Fallback model config if a checkpoint has none embedded')
+    ap.add_argument('--raw-dir', default='data/raw/synthetic/piano')
+    ap.add_argument('--pianos', nargs='*', default=None,
+                    help="Default: the first checkpoint's held-out pianos, else all")
+    ap.add_argument('--velocities', nargs='+', type=int, default=[80])
+    ap.add_argument('--source-midis', nargs='+', type=int, default=[36, 48, 60, 72, 84])
+    ap.add_argument('--midi-low', type=int, default=21)
+    ap.add_argument('--midi-high', type=int, default=108)
+    ap.add_argument('--target-step', type=int, default=1, help='Evaluate every Nth target note')
+    ap.add_argument('--listen-targets', nargs='*', type=int, default=[21, 36, 48, 60, 72, 84, 96, 108])
+    ap.add_argument('--duration', type=float, default=2.0, help='Scored window (training crop length)')
+    ap.add_argument('--context', type=float, default=4.0, help='Audio encoded before cropping')
+    ap.add_argument('--batch-size', type=int, default=8)
+    ap.add_argument('--no-codec-ceiling', action='store_true')
+    ap.add_argument('--no-resample', action='store_true')
+    ap.add_argument('--out-dir', default=None, help='Default: output/eval/<timestamp>')
+    ap.add_argument('--device', default=None)
+    return ap.parse_args()
+
+
+def main():
+    args = parse_args()
+    device = get_device(args.device)
+    out_dir = Path(args.out_dir or f'output/eval/{time.strftime("%Y%m%d_%H%M%S")}')
+    (out_dir / 'listen').mkdir(parents=True, exist_ok=True)
+    crop_frames = int(args.duration * SR / DAC_HOP)
+    n_samples = crop_frames * DAC_HOP
+
+    notes = RawNotes(project_root / args.raw_dir)
+    all_pianos = notes.pianos()
+    fallback_cfg = yaml.safe_load(open(project_root / args.config))
+
+    print(f'Device {device} | loading DAC ...')
+    dac = load_pretrained_dac(model_type=fallback_cfg['model']['dac_model_type'], device=device)
+    codec = Codec(dac, device, args.context, crop_frames)
+
+    models = []
+    for path in args.checkpoint:
+        adapter, cfg, epoch = load_adapter(path, dac, device, fallback_cfg)
+        train_pianos, split = train_pianos_of(cfg, all_pianos)
+        name = f'model:{Path(path).parent.name}/{Path(path).stem}'
+        models.append((name, adapter, train_pianos))
+        print(f'  {name} (epoch {epoch}) - trained on {"split " + split["name"] if split else "all pianos"}')
+
+    pianos = args.pianos
+    if not pianos:
+        held = [p for p in all_pianos if models and p not in models[0][2]]
+        pianos = held or all_pianos
+    for name, _a, train_pianos in models:
+        seen = [p for p in pianos if p in train_pianos]
+        if seen:
+            print(f'  NOTE: {name} was trained on {seen} - those rows measure seen pianos '
+                  f'(column piano_in_train), not one-shot generalisation.')
+
+    targets = list(range(args.midi_low, args.midi_high + 1, args.target_step))
+    for t in args.listen_targets:
+        if args.midi_low <= t <= args.midi_high and t not in targets:
+            targets.append(t)
+    targets.sort()
+
+    rows = []
+    gt_codec_cache = {}
+    jobs = [(p, v, s) for p in pianos for v in args.velocities for s in args.source_midis]
+    print(f'\n{len(pianos)} piano(s) x {len(args.velocities)} vel x {len(args.source_midis)} sources '
+          f'x {len(targets)} targets -> {out_dir}\n')
+
+    for piano, vel, src_midi in tqdm(jobs, desc='sources'):
+        src = notes.get(piano, src_midi, vel)
+        if src is None:
+            print(f'  missing source {piano} {src_midi} v{vel}, skipped')
+            continue
+        z_src, g_src = codec.encode(src)
+        listen_dir = out_dir / 'listen' / f'{piano}_v{vel:03d}_src{src_midi:03d}_{midi_name(src_midi)}'
+
+        refs = {t: notes.get(piano, t, vel) for t in targets}
+        valid = [t for t in targets if refs[t] is not None]
+        refs = {t: fit(refs[t], n_samples) for t in valid}
+
+        outputs = {t: {} for t in valid}       # target -> system -> audio
+        if not args.no_codec_ceiling:
+            for t in valid:
+                key = (piano, vel, t)
+                if key not in gt_codec_cache:
+                    z_t, g_t = codec.encode(notes.get(piano, t, vel))
+                    gt_codec_cache[key] = fit(codec.decode(z_t)[0] / g_t, n_samples)
+                outputs[t]['codec_ceiling'] = gt_codec_cache[key]
+        if not args.no_resample:
+            for t in valid:
+                outputs[t]['resample'] = resample_pitch_shift(src, t - src_midi, length=n_samples)
+        for name, adapter, _tp in models:
+            for i in range(0, len(valid), args.batch_size):
+                chunk = valid[i:i + args.batch_size]
+                B = len(chunk)
+                with torch.no_grad():
+                    zt, _ = adapter.stripper(z_src.expand(B, -1, -1))
+                    s = torch.full((B,), src_midi, dtype=torch.long, device=device)
+                    tg = torch.tensor(chunk, dtype=torch.long, device=device)
+                    audio = codec.decode(adapter.injector(zt, s, tg))
+                for t, a in zip(chunk, audio):
+                    outputs[t][name] = fit(a / g_src, n_samples)
+
+        for t in valid:
+            ref = refs[t]
+            for system, pred in outputs[t].items():
+                in_train = next((piano in tp for n, _a, tp in models if n == system), None)
+                row = {'system': system, 'piano': piano, 'velocity': vel, 'src_midi': src_midi,
+                       'tgt_midi': t, 'interval_st': t - src_midi,
+                       'register': band(t, REGISTERS), 'interval': band(abs(t - src_midi), INTERVALS),
+                       'piano_in_train': in_train}
+                row.update(compare(pred, ref, SR, target_hz=midi_hz(t)))
+                rows.append(row)
+            if t in args.listen_targets:
+                listen_dir.mkdir(parents=True, exist_ok=True)
+                tag = f'tgt{t:03d}_{midi_name(t)}'
+                sf.write(str(listen_dir / f'{tag}__gt.wav'), np.clip(ref, -1, 1), SR)
+                for system, pred in outputs[t].items():
+                    p = level_match(pred, ref)
+                    peak = np.abs(p).max()
+                    if peak > 0.99:
+                        p = p * 0.99 / peak
+                    safe = system.replace(':', '_').replace('/', '_')
+                    sf.write(str(listen_dir / f'{tag}__{safe}.wav'), p, SR)
+
+    if not rows:
+        sys.exit('Nothing evaluated.')
+    df = pd.DataFrame(rows)
+    df.to_csv(out_dir / 'per_item.csv', index=False)
+    by_sys, by_reg, by_int = summarise(df)
+
+    md = [f'# Adapter evaluation  ({time.strftime("%Y-%m-%d %H:%M")})', '',
+          f'Pianos: {", ".join(pianos)}  |  velocities {args.velocities}  |  sources {args.source_midis}  '
+          f'|  targets {args.midi_low}-{args.midi_high} step {args.target_step}  |  window {args.duration}s', '',
+          LEGEND, '', '## By system', '', to_md(by_sys), '',
+          '## By target register', '', to_md(by_reg), '',
+          '## By interval size (semitones)', '', to_md(by_int), '']
+    (out_dir / 'summary.md').write_text('\n'.join(md))
+    (out_dir / 'summary.json').write_text(json.dumps({
+        'args': vars(args),
+        'by_system': json.loads(by_sys.to_json(orient='index')),
+        'by_register': {f'{a} | {b}': v for (a, b), v in by_reg.to_dict(orient='index').items()},
+        'by_interval': {f'{a} | {b}': v for (a, b), v in by_int.to_dict(orient='index').items()},
+    }, indent=1, default=float))
+    print('\n'.join(md))
+    print(f'\nWrote {out_dir}/per_item.csv, summary.md, summary.json, listen/')
+
+
+if __name__ == '__main__':
+    main()

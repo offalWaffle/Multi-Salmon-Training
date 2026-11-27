@@ -249,6 +249,48 @@ python scripts/generate_instrument_dac.py \
 
 ---
 
+## 5b. Evaluation (held-out pianos + audio metrics)
+
+Validation loss is a latent-space number and can't tell you how a note *sounds*. Also, the default
+split only holds out ~9 notes of pianos the model has otherwise trained on. The product task is
+**one note of an unseen piano**, so evaluate on whole held-out pianos:
+
+```bash
+# 1. Write a leave-one-piano-out manifest (a small JSON listing latent paths - nothing is copied)
+python scripts/make_lopo_split.py --holdout German_Concert_for_salmon
+#    -> config/splits/lopo_german_concert.json
+
+# 2. Train on the other 7 pianos (checkpoints go to checkpoints/dac_adapter_lopo_german_concert/)
+python scripts/train_dac_adapter.py --split config/splits/lopo_german_concert.json
+#    (on vast.ai: pass the same flag through cloud/train.sh's ARGS)
+
+# 3. Score it against the real VST notes of the held-out piano
+python scripts/evaluate_adapter.py \
+    --checkpoint checkpoints/dac_adapter_lopo_german_concert/best_model.pt
+```
+
+`evaluate_adapter.py` renders every (source note -> target note) with each system and compares the result with
+the real VST recording of the target (raw WAVs in `data/raw/synthetic/piano`):
+
+| System | What it tells you |
+|---|---|
+| `codec_ceiling` | DAC round trip of the real target, the best any DAC-latent adapter can sound |
+| `resample` | the source sped up/slowed down (a plain sampler), the baseline to beat |
+| `model:<ckpt>` | one per `--checkpoint`, so you can pass several to compare runs |
+
+Metrics (`src/eval/metrics.py`; all except loudness are level-matched first): tuning error in cents,
+wrong-note and octave-error rates, multi-resolution STFT distance, high-frequency energy share (low-pass
+blur), spectral centroid (brightness), envelope error (attack/decay shape), decay-slope error (buzz / dying
+too fast), and loudness error. Results are broken down by target register and interval size. Outputs in
+`output/eval/<run>/`: `per_item.csv`, `summary.md`, `summary.json`, and `listen/`, which holds level-matched WAVs of a fixed
+note set with the ground truth next to every system, for A/B listening.
+
+A checkpoint trained on all pianos can still be evaluated; its rows are flagged `piano_in_train=True`
+(they measure seen-piano accuracy, not one-shot generalisation). Metric sanity tests:
+`python -m unittest tests.test_eval_metrics`.
+
+---
+
 ## 6. Cloud training (vast.ai + Backblaze B2)
 
 For a GPU run, everything is scripted under `cloud/`. Data flows through a Backblaze B2 bucket so
@@ -287,6 +329,7 @@ abandoned approaches has been moved under `legacy/` so the active path is unambi
 config/
   dac_adapter_config.yaml      the ACTIVE config (model dims, training, data, checkpoint paths)
   dac_latent_stats.yaml        latent normalisation stats
+  splits/                      held-out-piano split manifests (make_lopo_split.py)
 src/                           ← ACTIVE: the DAC pitch-adapter system, and only that
   models/
     dac_pitch_adapter.py         PitchStripper, PitchInjector, PitchProbe, DACPitchAdapter
@@ -298,11 +341,15 @@ src/                           ← ACTIVE: the DAC pitch-adapter system, and onl
     audio_utils.py, sfz_parser.py   generic audio / SFZ helpers
   training/
     dac_adapter_trainer.py       DACAdapterTrainer + cosine/magnitude loss
+  eval/
+    metrics.py, baselines.py     audio metrics + naive-resampling baseline
 scripts/                       ← ACTIVE entry points
   prepare_vst_piano.py           data prep (WAV → .pt + stratified split)
   precompute_dac_latents.py      audio .pt → latent .pt
-  train_dac_adapter.py           training entry point
+  train_dac_adapter.py           training entry point (--split for held-out-piano training)
   generate_instrument_dac.py     inference / instrument export
+  make_lopo_split.py             leave-one-piano-out split manifest -> config/splits/
+  evaluate_adapter.py            audio-metric evaluation vs ground truth + baselines (§5b)
   analyze_latent_pitch_correlation.py   latent↔pitch diagnostic
 cloud/                         vast.ai + B2 GPU training pipeline (see §6)
 docs/                          design docs (see §9)
@@ -373,6 +420,7 @@ fidelity before modelling even mattered. The narrative version is in
 
 - [`docs/dac_adapter_plan.md`](docs/dac_adapter_plan.md) - the adapter's design log and current
   state (closest companion to this README, though some loss details predate the cosine+magnitude switch).
+- [`docs/EVAL_HARNESS_SPEC.md`](docs/EVAL_HARNESS_SPEC.md) - evaluation harness spec: held-out-piano split, metrics, protocol, first baseline results.
 - [`docs/VAST_TRAINING_GUIDE.md`](docs/VAST_TRAINING_GUIDE.md) - full cloud-training walkthrough.
 - [`docs/ADVERSARIAL_DISENTANGLEMENT_APPROACH.md`](docs/ADVERSARIAL_DISENTANGLEMENT_APPROACH.md),
   [`docs/PITCH_NORMALIZATION_APPROACH.md`](docs/PITCH_NORMALIZATION_APPROACH.md),

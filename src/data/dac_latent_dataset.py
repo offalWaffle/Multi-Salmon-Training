@@ -221,9 +221,12 @@ class DACPitchPairDataset(Dataset):
     """
 
     def __init__(self, latent_dir, duration=2.0, sample_rate=44100, augment=False,
-                 include_identity=True, identity_ratio=0.1):
+                 include_identity=True, identity_ratio=0.1, files=None):
         """
         Args:
+            files: optional list of latent paths relative to `latent_dir` (from a
+                split manifest, see scripts/make_lopo_split.py). If omitted, every
+                sample_*.pt directly inside `latent_dir` is used.
             include_identity: also generate (i, i) "do nothing" pairs so the
                 injector sees src_midi == tgt_midi during training. Prevents
                 learned bias delta from corrupting the tail at low energy.
@@ -234,9 +237,12 @@ class DACPitchPairDataset(Dataset):
         self.augment = augment
 
         latent_dir = Path(latent_dir)
-        files = sorted(latent_dir.glob('sample_*.pt'))
+        if files is not None:
+            files = [latent_dir / f for f in files]
+        else:
+            files = sorted(latent_dir.glob('sample_*.pt'))
         if not files:
-            raise FileNotFoundError(f"No sample_*.pt files found in {latent_dir}")
+            raise FileNotFoundError(f"No latent files found for {latent_dir}")
 
         # Load and cache all samples; group by (instrument_id, velocity)
         self._latents   = []
@@ -310,7 +316,7 @@ def collate_fn_pairs(batch):
 
 def create_pair_dataloader(latent_dir, batch_size=16, duration=2.0, sample_rate=44100,
                            augment=False, num_workers=0, shuffle=True, pin_memory=False,
-                           include_identity=True, identity_ratio=0.1):
+                           include_identity=True, identity_ratio=0.1, files=None):
     from torch.utils.data import DataLoader
     dataset = DACPitchPairDataset(
         latent_dir=latent_dir,
@@ -319,6 +325,7 @@ def create_pair_dataloader(latent_dir, batch_size=16, duration=2.0, sample_rate=
         augment=augment,
         include_identity=include_identity,
         identity_ratio=identity_ratio,
+        files=files,
     )
     return DataLoader(
         dataset,

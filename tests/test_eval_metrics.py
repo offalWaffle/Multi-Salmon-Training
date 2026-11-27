@@ -1,0 +1,67 @@
+"""Sanity checks for src/eval on synthetic piano-like tones.  Run: python -m unittest tests.test_eval_metrics"""
+
+import unittest
+
+import numpy as np
+
+from src.eval import metrics as M
+from src.eval.baselines import resample_pitch_shift
+
+SR = 44100
+
+
+def tone(f0, dur=2.0, tau=0.5, n_partials=12, B=2e-4, sr=SR):
+    """Inharmonic, exponentially decaying partials - a crude struck string."""
+    t = np.arange(int(dur * sr)) / sr
+    x = np.zeros_like(t)
+    for k in range(1, n_partials + 1):
+        fk = k * f0 * np.sqrt(1 + B * k * k)
+        if fk < sr / 2:
+            x += np.sin(2 * np.pi * fk * t) / k
+    return 0.5 * x * np.exp(-t / tau) / np.abs(x).max()
+
+
+class TestMetrics(unittest.TestCase):
+    def test_identical_is_zero(self):
+        x = tone(220.0)
+        m = M.compare(x, x, SR, target_hz=220.0)
+        self.assertAlmostEqual(m['pitch_offset_cents'], 0.0, delta=1.0)
+        self.assertAlmostEqual(m['mrstft'], 0.0, places=6)
+        self.assertAlmostEqual(m['envelope_err_db'], 0.0, places=6)
+        self.assertAlmostEqual(m['level_err_db'], 0.0, places=6)
+        self.assertEqual(m['octave_error'], 0.0)
+
+    def test_pitch_offset(self):
+        for f0 in (55.0, 261.6, 1760.0):
+            for cents in (30.0, -100.0):
+                got = M.pitch_offset_cents(tone(f0 * 2 ** (cents / 1200)), tone(f0), SR)
+                self.assertAlmostEqual(got, cents, delta=4.0, msg=f'f0={f0} cents={cents}')
+
+    def test_octave_error_detected(self):
+        m = M.compare(tone(220.0, n_partials=4), tone(440.0, n_partials=4), SR, target_hz=440.0)
+        self.assertEqual(m['octave_error'], 1.0)
+
+    def test_level_error(self):
+        x = tone(330.0)
+        self.assertAlmostEqual(M.level_error_db(0.5 * x, x), -6.02, delta=0.01)
+
+    def test_decay_rate(self):
+        # amplitude e^{-t/tau} -> -20*log10(e)/tau dB/s
+        got = M.decay_rate_db_per_s(tone(440.0, tau=0.5), SR)
+        self.assertAlmostEqual(got, -8.686 / 0.5, delta=1.0)
+
+    def test_duller_reads_negative_hf(self):
+        bright, dull = tone(880.0, n_partials=20), tone(880.0, n_partials=3)
+        self.assertLess(M.hf_ratio_err_db(dull, bright, SR), -10.0)
+        self.assertLess(M.centroid_err_cents(dull, bright, SR), 0.0)
+
+    def test_resample_baseline_tuning(self):
+        src = tone(220.0, dur=3.0)
+        for st in (-7, 2, 12):
+            y = resample_pitch_shift(src, st, length=2 * SR)
+            ref = tone(220.0 * 2 ** (st / 12), dur=2.0)
+            self.assertAlmostEqual(M.pitch_offset_cents(y, ref, SR), 0.0, delta=4.0, msg=f'st={st}')
+
+
+if __name__ == '__main__':
+    unittest.main()
