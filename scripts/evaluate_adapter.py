@@ -33,6 +33,17 @@ Usage:
     python scripts/evaluate_adapter.py \
         --checkpoint checkpoints/dac_adapter/best_model.pt checkpoints/dac_adapter/checkpoint_epoch_49.pt \
         --pianos Jazz_Player_for_salmon --velocities 80
+
+Multi-anchor mode (--anchors): simulates recording several notes of one piano
+(e.g. --anchors 24 36 48 60 = C1 C2 C3 C4). Each target is rendered from the
+recorded notes instead of one fixed source, and the interval tables become
+"distance to the nearest anchor". Systems:
+    resample@nearest        stretch the nearest anchor (a sampler with N samples)
+    model@nearest:<name>    translate from the nearest anchor
+    model@blend:<name>      between two anchors, translate from both and mix the
+                            two same-pitch latents by inverse distance; outside
+                            the anchor range this equals model@nearest
+No retraining is involved. See docs/MULTI_ANCHOR_PLAN.md for the roadmap.
 """
 
 import argparse
@@ -161,6 +172,37 @@ def load_adapter(path, dac, device, fallback_cfg):
     return adapter, cfg, ckpt.get('epoch', '?')
 
 
+def model_latents(adapter, z_src, src_midi, targets, device, batch_size):
+    """Injector output latents [len(targets), 1024, T] for one source latent."""
+    outs = []
+    for i in range(0, len(targets), batch_size):
+        chunk = targets[i:i + batch_size]
+        B = len(chunk)
+        with torch.no_grad():
+            zt, _ = adapter.stripper(z_src.expand(B, -1, -1))
+            s = torch.full((B,), src_midi, dtype=torch.long, device=device)
+            tg = torch.tensor(chunk, dtype=torch.long, device=device)
+            outs.append(adapter.injector(zt, s, tg))
+    return torch.cat(outs)
+
+
+def decode_batched(codec, z, batch_size):
+    return np.concatenate([codec.decode(z[i:i + batch_size]) for i in range(0, len(z), batch_size)])
+
+
+def nearest_anchor(t, anchors):
+    return min(anchors, key=lambda a: (abs(t - a), a))
+
+
+def bracket(t, anchors):
+    """(lower, upper) anchors strictly around t, or None outside the anchor range / on an anchor."""
+    lo = [a for a in anchors if a < t]
+    hi = [a for a in anchors if a > t]
+    if not lo or not hi or t in anchors:
+        return None
+    return max(lo), min(hi)
+
+
 def train_pianos_of(cfg, all_pianos):
     """Which pianos the checkpoint was trained on (all of them, unless it used a split)."""
     split_file = (cfg.get('data') or {}).get('split_file')
@@ -233,6 +275,9 @@ def parse_args():
                     help="Default: the first checkpoint's held-out pianos, else all")
     ap.add_argument('--velocities', nargs='+', type=int, default=[80])
     ap.add_argument('--source-midis', nargs='+', type=int, default=[36, 48, 60, 72, 84])
+    ap.add_argument('--anchors', nargs='*', type=int, default=None,
+                    help='Multi-anchor mode: MIDI notes "recorded" from each piano (e.g. 24 36 48 60); '
+                         'overrides --source-midis')
     ap.add_argument('--midi-low', type=int, default=21)
     ap.add_argument('--midi-high', type=int, default=108)
     ap.add_argument('--target-step', type=int, default=1, help='Evaluate every Nth target note')
@@ -287,23 +332,35 @@ def main():
             targets.append(t)
     targets.sort()
 
+    anchor_mode = bool(args.anchors)
+    if anchor_mode:
+        anchors = sorted(set(args.anchors))
+        jobs = [(p, v, anchors) for p in pianos for v in args.velocities]
+        print(f'\nMulti-anchor mode: anchors {[midi_name(a) for a in anchors]}')
+    else:
+        jobs = [(p, v, [s]) for p in pianos for v in args.velocities for s in args.source_midis]
+    sys_train = {name: tp for name, _a, tp in models}
+    suffix = '@nearest' if anchor_mode else ''
+    print(f'{len(jobs)} job(s) x {len(targets)} targets -> {out_dir}\n')
+
     rows = []
     gt_codec_cache = {}
-    jobs = [(p, v, s) for p in pianos for v in args.velocities for s in args.source_midis]
-    print(f'\n{len(pianos)} piano(s) x {len(args.velocities)} vel x {len(args.source_midis)} sources '
-          f'x {len(targets)} targets -> {out_dir}\n')
-
-    for piano, vel, src_midi in tqdm(jobs, desc='sources'):
-        src = notes.get(piano, src_midi, vel)
-        if src is None:
-            print(f'  missing source {piano} {src_midi} v{vel}, skipped')
+    for piano, vel, srcs in tqdm(jobs, desc='jobs'):
+        recs = {a: notes.get(piano, a, vel) for a in srcs}
+        missing = [a for a, r in recs.items() if r is None]
+        if missing:
+            print(f'  missing source(s) {missing} for {piano} v{vel}, skipped')
             continue
-        z_src, g_src = codec.encode(src)
-        listen_dir = out_dir / 'listen' / f'{piano}_v{vel:03d}_src{src_midi:03d}_{midi_name(src_midi)}'
+        enc = {a: codec.encode(recs[a]) for a in srcs}          # anchor -> (latent, input gain)
+        label = ('anchors' + '-'.join(str(a) for a in srcs)) if anchor_mode \
+            else f'src{srcs[0]:03d}_{midi_name(srcs[0])}'
+        listen_dir = out_dir / 'listen' / f'{piano}_v{vel:03d}_{label}'
 
         refs = {t: notes.get(piano, t, vel) for t in targets}
         valid = [t for t in targets if refs[t] is not None]
         refs = {t: fit(refs[t], n_samples) for t in valid}
+        near = {t: nearest_anchor(t, srcs) for t in valid}
+        brk = {t: bracket(t, srcs) for t in valid} if anchor_mode else {}
 
         outputs = {t: {} for t in valid}       # target -> system -> audio
         if not args.no_codec_ceiling:
@@ -315,27 +372,47 @@ def main():
                 outputs[t]['codec_ceiling'] = gt_codec_cache[key]
         if not args.no_resample:
             for t in valid:
-                outputs[t]['resample'] = resample_pitch_shift(src, t - src_midi, length=n_samples)
+                outputs[t]['resample' + suffix] = resample_pitch_shift(recs[near[t]], t - near[t], length=n_samples)
         for name, adapter, _tp in models:
-            for i in range(0, len(valid), args.batch_size):
-                chunk = valid[i:i + args.batch_size]
-                B = len(chunk)
-                with torch.no_grad():
-                    zt, _ = adapter.stripper(z_src.expand(B, -1, -1))
-                    s = torch.full((B,), src_midi, dtype=torch.long, device=device)
-                    tg = torch.tensor(chunk, dtype=torch.long, device=device)
-                    audio = codec.decode(adapter.injector(zt, s, tg))
-                for t, a in zip(chunk, audio):
-                    outputs[t][name] = fit(a / g_src, n_samples)
+            # latents each anchor has to produce: its nearest targets, plus both sides of a blend
+            need = {a: sorted({t for t in valid if near[t] == a} |
+                              {t for t in valid if brk.get(t) and a in brk[t]}) for a in srcs}
+            lat = {}
+            for a in srcs:
+                if need[a]:
+                    z = model_latents(adapter, enc[a][0], a, need[a], device, args.batch_size)
+                    lat[a] = {t: z[i] for i, t in enumerate(need[a])}
+            nname = name.replace('model:', f'model{suffix}:')
+            audio = decode_batched(codec, torch.stack([lat[near[t]][t] for t in valid]), args.batch_size)
+            for t, a in zip(valid, audio):
+                outputs[t][nname] = fit(a / enc[near[t]][1], n_samples)
+            if anchor_mode:
+                bname = name.replace('model:', 'model@blend:')
+                bt = [t for t in valid if brk[t]]
+                if bt:
+                    zs, inv_gain = [], []
+                    for t in bt:
+                        lo, hi = brk[t]
+                        w = (hi - t) / (hi - lo)                       # weight of the lower anchor
+                        zs.append(w * lat[lo][t] + (1 - w) * lat[hi][t])
+                        inv_gain.append(w / enc[lo][1] + (1 - w) / enc[hi][1])
+                    audio = decode_batched(codec, torch.stack(zs), args.batch_size)
+                    for t, a, g in zip(bt, audio, inv_gain):
+                        outputs[t][bname] = fit(a * g, n_samples)
+                for t in valid:
+                    if not brk[t]:
+                        outputs[t][bname] = outputs[t][nname]
 
         for t in valid:
-            ref = refs[t]
+            ref, src_midi = refs[t], near[t]
             for system, pred in outputs[t].items():
-                in_train = next((piano in tp for n, _a, tp in models if n == system), None)
+                base = ('model:' + system.split(':', 1)[1]) if system.startswith('model') else None
                 row = {'system': system, 'piano': piano, 'velocity': vel, 'src_midi': src_midi,
                        'tgt_midi': t, 'interval_st': t - src_midi,
                        'register': band(t, REGISTERS), 'interval': band(abs(t - src_midi), INTERVALS),
-                       'piano_in_train': in_train}
+                       'piano_in_train': (piano in sys_train[base]) if base in sys_train else None}
+                if anchor_mode:
+                    row['anchors'] = '-'.join(str(a) for a in srcs)
                 row.update(compare(pred, ref, SR, target_hz=midi_hz(t)))
                 rows.append(row)
             if t in args.listen_targets:
@@ -347,7 +424,7 @@ def main():
                     peak = np.abs(p).max()
                     if peak > 0.99:
                         p = p * 0.99 / peak
-                    safe = system.replace(':', '_').replace('/', '_')
+                    safe = system.replace(':', '_').replace('/', '_').replace('@', '_')
                     sf.write(str(listen_dir / f'{tag}__{safe}.wav'), p, SR)
 
     if not rows:
@@ -356,12 +433,15 @@ def main():
     df.to_csv(out_dir / 'per_item.csv', index=False)
     by_sys, by_reg, by_int = summarise(df)
 
+    src_desc = f'anchors {args.anchors}' if anchor_mode else f'sources {args.source_midis}'
+    int_title = ('## By distance to nearest anchor (semitones)' if anchor_mode
+                 else '## By interval size (semitones)')
     md = [f'# Adapter evaluation  ({time.strftime("%Y-%m-%d %H:%M")})', '',
-          f'Pianos: {", ".join(pianos)}  |  velocities {args.velocities}  |  sources {args.source_midis}  '
+          f'Pianos: {", ".join(pianos)}  |  velocities {args.velocities}  |  {src_desc}  '
           f'|  targets {args.midi_low}-{args.midi_high} step {args.target_step}  |  window {args.duration}s', '',
           LEGEND, '', '## By system', '', to_md(by_sys), '',
           '## By target register', '', to_md(by_reg), '',
-          '## By interval size (semitones)', '', to_md(by_int), '']
+          int_title, '', to_md(by_int), '']
     (out_dir / 'summary.md').write_text('\n'.join(md))
     (out_dir / 'summary.json').write_text(json.dumps({
         'args': vars(args),

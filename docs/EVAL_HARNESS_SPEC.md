@@ -90,6 +90,12 @@ scale. The reference is the raw ground-truth WAV, cropped to the same 88,064 sam
 | `resample` | source resampled by 2^(-n/12) and played at 44.1 kHz | Plain-sampler floor |
 | `model:<dir>/<stem>` | stripper → injector(src, tgt) → decode, batched | The checkpoint(s) under test |
 
+**Multi-anchor mode** (`--anchors a1 a2 ...`): instead of one source per job, each (piano, velocity)
+is "recorded" at the anchor notes, and every target is rendered from the nearest anchor
+(`resample@nearest`, `model@nearest:*`). Between two anchors, `model@blend:*` mixes the two
+target-pitch latents by inverse distance. `src_midi` / `interval` then mean nearest anchor / distance
+to it. Roadmap: [`MULTI_ANCHOR_PLAN.md`](MULTI_ANCHOR_PLAN.md).
+
 ## 6. Metrics
 
 All metrics except `level_err_db` are computed after RMS-matching the prediction to the reference.
@@ -132,7 +138,7 @@ samples per training step. This harness is the tool for deciding whether that co
   level-matched to the ground truth (peak-guarded), for targets A0, C2–C8.
 
 CLI flags: `--checkpoint` (0..n), `--pianos`, `--velocities`, `--source-midis`, `--midi-low/high`,
-`--target-step`, `--listen-targets`, `--duration`, `--context`, `--batch-size`, `--no-codec-ceiling`,
+`--target-step`, `--anchors`, `--listen-targets`, `--duration`, `--context`, `--batch-size`, `--no-codec-ceiling`,
 `--no-resample`, `--out-dir`, `--device`.
 
 ## 9. Validation & known limitations
@@ -170,5 +176,26 @@ Findings:
 - Model outputs for one target from different sources are closer to each other (MR-STFT 0.3–0.6) than to
   the truth (0.8–0.9). The model emits a per-target-pitch template, which is the regression-to-the-mean signature.
 
-**Next:** train `--split config/splits/lopo_german_concert.json` and evaluate it to get the true
-one-shot baseline. Then test resample-then-correct and an adversarial loss against these numbers.
+### Held-out baseline (true one-shot)
+
+`checkpoints/dac_adapter_lopo_german_concert/best_model.pt`: trained with
+`config/dac_adapter_matched_baseline.yaml --split config/splits/lopo_german_concert.json` (100 epochs,
+best held-out val 0.3014). Same protocol, German Concert never seen
+(`output/eval/lopo_german_concert_matched/`):
+
+| | pitch \|cents\| | wrong note | octave err | MR-STFT | HF ratio dB | centroid cents | envelope dB | decay dB/s |
+|---|---|---|---|---|---|---|---|---|
+| held-out model | 6.20 | 1% | 7% | 0.85 | −6.8 | −235 | 8.98 | −7.6 |
+| seen model (above) | 0.32 | 0% | 0% | 0.78 | −3.7 | −141 | 8.65 | −8.0 |
+
+Findings:
+- From sources C2, C3, C5 and C6, the held-out and seen models score almost the same (MR-STFT
+  0.76–0.79 vs 0.76–0.79; envelope within 0.3 dB). The seen model wasn't using its knowledge of the
+  piano either, which is consistent with the per-target template. The cost of not having seen the piano
+  is mostly brightness (−235 vs −141 cents): the template comes from darker training pianos.
+- Source C4 accounts for most of the gap: MR-STFT 1.10, 23% octave errors, and 13–19 dB envelope error
+  for targets G3–D♯5, even 1 semitone away.
+- The octave errors at targets 31, 32 and 59 occur from every source while xcorr reads ~0 cents. These
+  are probably pYIN locking onto a weak fundamental, not wrong notes.
+
+**Next:** resample-then-correct, and an adversarial loss, measured against the held-out numbers.

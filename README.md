@@ -285,6 +285,11 @@ too fast), and loudness error. Results are broken down by target register and in
 `output/eval/<run>/`: `per_item.csv`, `summary.md`, `summary.json`, and `listen/`, which holds level-matched WAVs of a fixed
 note set with the ground truth next to every system, for A/B listening.
 
+**Multi-anchor mode** (`--anchors 24 36 48 60`) simulates recording several notes of one piano and
+generating the rest from the nearest one (or a blend of the two bracketing ones), against a sampler
+stretching the nearest recording. Evaluation only for now. The roadmap is in
+[`docs/MULTI_ANCHOR_PLAN.md`](docs/MULTI_ANCHOR_PLAN.md).
+
 A checkpoint trained on all pianos can still be evaluated; its rows are flagged `piano_in_train=True`
 (they measure seen-piano accuracy, not one-shot generalisation). Metric sanity tests:
 `python -m unittest tests.test_eval_metrics`.
@@ -411,6 +416,8 @@ fidelity before modelling even mattered. The narrative version is in
 ### Known next steps / open ideas
 - Re-enable the pitch probe (`pitch_probe_weight > 0`) if pitch identity needs reinforcing.
 - Listen-test after ~20 epochs, assessing pitch-transfer quality across registers.
+- Multiple input notes ("record C1–C4 in a pub, get 88 keys"): deferred until the one-note model's
+  output depends on its source - see [`docs/MULTI_ANCHOR_PLAN.md`](docs/MULTI_ANCHOR_PLAN.md).
 - Velocity is currently a *grouping key only* - the adapter does not yet translate velocity. A
   natural extension is to condition the injector on src/tgt velocity the same way it does pitch.
 
@@ -420,6 +427,7 @@ fidelity before modelling even mattered. The narrative version is in
 
 - [`docs/dac_adapter_plan.md`](docs/dac_adapter_plan.md) - the adapter's design log and current
   state (closest companion to this README, though some loss details predate the cosine+magnitude switch).
+- [`docs/MULTI_ANCHOR_PLAN.md`](docs/MULTI_ANCHOR_PLAN.md) - future work: instruments from several recorded notes (eval mode exists, first results, roadmap).
 - [`docs/EVAL_HARNESS_SPEC.md`](docs/EVAL_HARNESS_SPEC.md) - evaluation harness spec: held-out-piano split, metrics, protocol, first baseline results.
 - [`docs/VAST_TRAINING_GUIDE.md`](docs/VAST_TRAINING_GUIDE.md) - full cloud-training walkthrough.
 - [`docs/ADVERSARIAL_DISENTANGLEMENT_APPROACH.md`](docs/ADVERSARIAL_DISENTANGLEMENT_APPROACH.md),
