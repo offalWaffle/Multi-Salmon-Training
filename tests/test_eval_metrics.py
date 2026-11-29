@@ -62,6 +62,18 @@ class TestMetrics(unittest.TestCase):
         self.assertLess(abs(M.sub_f0_excess_db(ref, ref, SR, 330.0)), 1e-6)
         self.assertGreater(M.sub_f0_excess_db(hummed, ref, SR, 330.0), 20.0)
 
+    def test_pitch_wobble(self):
+        t = np.arange(2 * SR) / SR
+        def note(f0, cents):
+            y = 0
+            for k in range(1, 10):
+                inst = k * f0 * 2 ** (cents / 1200 * np.sin(2 * np.pi * 5.0 * t))
+                y = y + np.sin(2 * np.pi * np.cumsum(inst) / SR) / k * np.exp(-t * (1 + 0.3 * k))
+            return y
+        self.assertLess(M.pitch_wobble_cents(note(262.0, 0), SR, 262.0), 0.5)
+        # +-10 cent sine vibrato -> RMS 7.07 cents
+        self.assertAlmostEqual(M.pitch_wobble_cents(note(262.0, 10), SR, 262.0), 7.07, delta=1.0)
+
     def test_resample_baseline_tuning(self):
         src = tone(220.0, dur=3.0)
         for st in (-7, 2, 12):

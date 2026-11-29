@@ -112,6 +112,7 @@ def main():
         centroid_cents=('centroid_err_cents', 'mean'),
         envelope_db=('envelope_err_db', 'mean'),
         decay_db_s=('decay_rate_err_db_s', 'mean'),
+        wobble_c=('wobble_excess_cents', 'median'),
     )
     t.insert(1, 'worst_src_mrstft', by_src.max(axis=1))
     t.insert(2, 'worst_src', by_src.idxmax(axis=1))
@@ -145,7 +146,7 @@ def main():
         f'# Checkpoint scan: {names}', '',
         f'Sources {args.source_midis}, every {args.target_step} keys, identity items excluded. '
         f'Sorted by mean MR-STFT. hum_share = items with sub_f0_excess_db > {args.hum_db} dB '
-        f'(informational). Not selected: worst source > mean + {args.max_src_gap}.', '',
+        f'(informational). wobble_c = median pitch-warble excess over the real note, cents. Not selected: worst source > mean + {args.max_src_gap}.', '',
         *lines, '', f'Selected: `{path}`', ''])
     (out_dir / 'ranking.md').write_text(md)
     (out_dir / 'selection.json').write_text(json.dumps({

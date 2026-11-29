@@ -22,6 +22,10 @@ Metric guide (lower |value| is better for all):
     level_err_db         raw RMS loudness error, before level matching
     sub_f0_excess_db     extra energy below 0.8 x f0 vs the reference (positive =
                          spurious low tone / hum; needs target_hz)
+    pitch_wobble_cents   RMS frame-by-frame pitch deviation after a linear detrend,
+                         from per-partial peak tracking (warble / wow; needs target_hz)
+    wobble_excess_cents  pitch_wobble_cents of pred minus that of the reference
+                         (real strings beat a little, so ~1 cent is normal)
 """
 
 import numpy as np
@@ -201,6 +205,81 @@ def sub_f0_excess_db(pred, ref, sr, f0_hz, n_fft=8192, fmin=20.0, analysis_s=1.5
     return float(share_db(pred) - share_db(ref))
 
 
+def pitch_track_cents(x, sr, f0_hz, start_s=0.1, end_s=1.5, max_partials=12,
+                      fmax=6000.0, floor_db=40.0):
+    """Frame-by-frame pitch deviation (cents, around the note's own median).
+
+    Tracks each harmonic partial separately (piano partials are stretched, so
+    they are located in the time-averaged spectrum, not assumed at k x f0),
+    refines its frequency per frame by parabolic interpolation of the log
+    magnitude, converts to cents around that partial's median, then averages
+    the partials per frame weighted by power. Much finer than pYIN (10-cent
+    bins), so it sees the few-cent warble that a median pitch hides.
+
+    The FFT size scales with the note (>= 6 bins between partials): long for
+    the bass, short in the treble, so fast wobble isn't smoothed away.
+    Returns (track_cents [frames], hop_s); empty track if no stable partial.
+    """
+    n_fft = int(np.clip(2 ** np.ceil(np.log2(6 * sr / f0_hz)), 2048, 8192))
+    hop = 256
+    seg = np.asarray(x[int(start_s * sr):int(end_s * sr)], dtype=np.float64)
+    if len(seg) < n_fft + 4 * hop:
+        return np.zeros(0), hop / sr
+    S = _stft_mag(seg, n_fft, hop)                                  # [frames, bins]
+    L = np.log(S + EPS)
+    P = S ** 2
+    avg = P.mean(axis=0)
+    binhz = sr / n_fft
+    peaks = []
+    for k in range(1, max_partials + 1):
+        fk = k * f0_hz
+        if fk > min(fmax, 0.45 * sr):
+            break
+        half = min(0.03, 0.4 / k) * fk                               # stay clear of k±1
+        lo, hi = int((fk - half) / binhz), int(np.ceil((fk + half) / binhz))
+        lo, hi = max(lo, 2), min(hi, len(avg) - 3)
+        if hi <= lo:
+            continue
+        peaks.append(lo + int(np.argmax(avg[lo:hi + 1])))
+    if not peaks:
+        return np.zeros(0), hop / sr
+    strongest = max(avg[b] for b in peaks)
+    peaks = [b for b in peaks if 10 * np.log10(avg[b] / strongest + EPS) > -floor_db]
+
+    devs, wts = [], []
+    for b in peaks:
+        win = np.arange(b - 2, b + 3)                               # +-2 bins around the partial
+        k = win[np.argmax(L[:, win], axis=1)]                       # per-frame peak bin
+        k = np.clip(k, 1, L.shape[1] - 2)
+        r = np.arange(L.shape[0])
+        a, m, c = L[r, k - 1], L[r, k], L[r, k + 1]
+        den = a - 2 * m + c
+        d = np.where(np.abs(den) > EPS, 0.5 * (a - c) / np.where(np.abs(den) > EPS, den, 1), 0.0)
+        f = (k + np.clip(d, -0.5, 0.5)) * binhz
+        cents = 1200 * np.log2(f / np.median(f))
+        devs.append(cents)
+        wts.append(P[r, k])
+    devs, wts = np.array(devs), np.array(wts)                       # [partials, frames]
+    frame_pow = wts.sum(axis=0)
+    keep = 10 * np.log10(frame_pow / (frame_pow.max() + EPS) + EPS) > -floor_db
+    track = (devs * wts).sum(axis=0) / (frame_pow + EPS)
+    return track[keep], hop / sr
+
+
+def pitch_wobble_cents(x, sr, f0_hz, **kw):
+    """RMS pitch deviation (cents) after removing a linear trend.
+
+    The trend removal keeps the slow, natural pitch fall of a decaying string
+    out of it, so what's left is warble / wow / jitter. nan if untrackable.
+    """
+    track, _ = pitch_track_cents(x, sr, f0_hz, **kw)
+    if len(track) < 8:
+        return float('nan')
+    t = np.arange(len(track))
+    resid = track - np.polyval(np.polyfit(t, track, 1), t)
+    return float(np.sqrt(np.mean(resid ** 2)))
+
+
 def compare(pred, ref, sr, target_hz=None):
     """All metrics for one (prediction, reference) pair."""
     pred, ref = _align(pred, ref)
@@ -214,6 +293,9 @@ def compare(pred, ref, sr, target_hz=None):
     out['decay_rate_err_db_s'] = decay_rate_db_per_s(p, sr) - decay_rate_db_per_s(ref, sr)
     if target_hz is not None:
         out['sub_f0_excess_db'] = sub_f0_excess_db(p, ref, sr, target_hz)
+        wp, wr = pitch_wobble_cents(p, sr, target_hz), pitch_wobble_cents(ref, sr, target_hz)
+        out['pitch_wobble_cents'] = wp
+        out['wobble_excess_cents'] = wp - wr
         fp, fr = f0_median_hz(p, sr, target_hz), f0_median_hz(ref, sr, target_hz)
         out['f0_pred_hz'], out['f0_ref_hz'] = fp, fr
         both = np.isfinite(fp) and np.isfinite(fr)

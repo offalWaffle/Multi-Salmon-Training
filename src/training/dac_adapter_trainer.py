@@ -13,6 +13,8 @@ Pairs share instrument + velocity; only pitch differs (or src == tgt for the
 identity-pair subset). No DAC decoder in the gradient path. No adversarial loss.
 """
 
+import math
+
 import torch
 import torch.nn.functional as F
 import torch.optim as optim
@@ -79,6 +81,62 @@ def _multires_stft_loss(pred_audio, tgt_audio, fft_sizes=(512, 1024, 2048), eps=
     return total / len(fft_sizes)
 
 
+def _partial_pitch_loss(pred_audio, tgt_audio, tgt_midi, sr=44100, max_partials=10,
+                        fmax=6000.0, floor_db=30.0, hop=256, scale_cents=10.0, eps=1e-8):
+    """Frame-by-frame pitch-stability loss (differentiable).
+
+    The magnitude STFT loss can't see a few cents of pitch drift (its bins are
+    20-80 Hz wide), so it lets the adapter's warble through; see the
+    pitch_wobble_cents metric. For each strong partial of the target (located
+    in its time-averaged spectrum, so piano stretch is handled) this takes a
+    power-weighted frequency within +-2 bins per frame, for prediction and
+    target alike, and penalises the cents gap, weighted by the target
+    partial's power. Penalises drift and constant detuning alike, but the
+    adapter's tuning is already ~0.5 cents, so in practice it is the warble.
+
+    FFT size scales with the note (>= 6 bins between partials, 2048-8192).
+    Returns a scalar ~ mean |cents gap| / scale_cents (smooth L1, beta 0.2).
+    """
+    total, count = pred_audio.new_zeros(()), 0
+    for i in range(pred_audio.shape[0]):
+        f0 = 440.0 * 2 ** ((float(tgt_midi[i]) - 69) / 12)
+        n_fft = int(min(8192, max(2048, 2 ** math.ceil(math.log2(6 * sr / f0)))))
+        if pred_audio.shape[-1] < n_fft + 4 * hop:
+            continue
+        win = torch.hann_window(n_fft, device=pred_audio.device)
+        spec = lambda x: torch.stft(x.float(), n_fft=n_fft, hop_length=hop, window=win,
+                                    center=False, return_complex=True).abs() ** 2   # [bins, frames]
+        Pp, Pt = spec(pred_audio[i]), spec(tgt_audio[i]).detach()
+        avg = Pt.mean(dim=1)
+        binhz = sr / n_fft
+        bins = []
+        for k in range(1, max_partials + 1):
+            fk = k * f0
+            if fk > min(fmax, 0.45 * sr):
+                break
+            half = min(0.03, 0.4 / k) * fk
+            lo, hi = max(2, int((fk - half) / binhz)), min(len(avg) - 3, int(math.ceil((fk + half) / binhz)))
+            if hi > lo:
+                bins.append(lo + int(torch.argmax(avg[lo:hi + 1])))
+        if not bins:
+            continue
+        strongest = max(float(avg[b]) for b in bins)
+        bins = [b for b in bins if float(avg[b]) > strongest * 10 ** (-floor_db / 10)]
+        idx = torch.tensor([[b + j for j in range(-2, 3)] for b in bins], device=pred_audio.device)  # [K, 5]
+        fr = idx.float() * binhz                                                   # [K, 5]
+
+        def centroid(P):
+            band = P[idx]                                                          # [K, 5, frames]
+            return (band * fr[..., None]).sum(1) / (band.sum(1) + eps), band.sum(1)
+        fp, _ = centroid(Pp)
+        ft, wt = centroid(Pt)
+        gap = 1200 * torch.log2((fp + eps) / (ft + eps)) / scale_cents             # [K, frames]
+        w = wt / (wt.sum() + eps)
+        total = total + (F.smooth_l1_loss(gap, torch.zeros_like(gap), reduction='none', beta=0.2) * w).sum()
+        count += 1
+    return total / max(1, count)
+
+
 class DACAdapterTrainer:
     def __init__(self, config, dac_model, device='mps'):
         self.config = config
@@ -112,6 +170,9 @@ class DACAdapterTrainer:
         self.magnitude_weight  = train_cfg.get('magnitude_loss_weight', 0.1)
         self.stft_weight       = train_cfg.get('stft_loss_weight', 0.0)      # 0 = off
         self.stft_subbatch     = train_cfg.get('stft_decode_subbatch', 4)    # samples decoded/step
+        # Pitch-stability loss on the same decoded window (see _partial_pitch_loss)
+        self.pitch_weight      = train_cfg.get('pitch_stability_weight', 0.0)  # 0 = off
+        self.audio_terms       = self.stft_weight > 0 or self.pitch_weight > 0
         self.tail_weighting    = train_cfg.get('direction_tail_weighting', False)
         # Cheap STFT loss: decode only a random window of the predicted latent
         # (plus context frames so the window matches a full decode to ~0.1%),
@@ -147,8 +208,12 @@ class DACAdapterTrainer:
             self._tgt_audio_cache[key] = torch.cat(chunks)
         return self._tgt_audio_cache[key]
 
-    def _stft_term(self, z_modified, tgt_latent, tgt_idx, dataset, start=None):
-        """Multi-res STFT loss on the first stft_subbatch items of the batch."""
+    def _stft_term(self, z_modified, tgt_latent, tgt_idx, dataset, start=None, tgt_midi=None):
+        """Audio-domain losses on the first stft_subbatch items of the batch.
+
+        Returns (multi-res STFT loss, pitch-stability loss); a term whose weight
+        is 0 comes back as a zero tensor.
+        """
         n = min(self.stft_subbatch, z_modified.shape[0])
         T = z_modified.shape[-1]
         hop = 512
@@ -167,7 +232,11 @@ class DACAdapterTrainer:
         else:
             with torch.no_grad():
                 tgt = self.adapter.dac.decode(tgt_latent[:n])[:, 0][:, a * hop:(a + w) * hop]
-        return _multires_stft_loss(pred, tgt)
+        zero = pred.new_zeros(())
+        stft = _multires_stft_loss(pred, tgt) if self.stft_weight > 0 else zero
+        pitch = (_partial_pitch_loss(pred, tgt, tgt_midi[:n])
+                 if self.pitch_weight > 0 and tgt_midi is not None else zero)
+        return stft, pitch
 
     # ------------------------------------------------------------------
     # Training epoch
@@ -182,6 +251,7 @@ class DACAdapterTrainer:
         total_mag_loss   = 0.0
         total_probe_loss = 0.0
         total_stft_loss  = 0.0
+        total_pitch_loss = 0.0
         num_batches      = 0
         stft_steps       = 0
         src_correct      = 0   # tracked but not printed; used to confirm src suppression
@@ -212,13 +282,13 @@ class DACAdapterTrainer:
             # Multi-resolution STFT loss on a decoded sub-batch (and, with
             # stft_window_s, a random time window). The decoded target latent
             # is the reference: the best a latent adapter can sound.
-            do_stft = self.stft_weight > 0 and self.global_step % self.stft_every == 0
+            do_stft = self.audio_terms and self.global_step % self.stft_every == 0
             if do_stft:
-                stft_loss = self._stft_term(z_modified, tgt_latent, batch.get('tgt_idx'),
-                                            train_loader.dataset)
+                stft_loss, pitch_loss = self._stft_term(z_modified, tgt_latent, batch.get('tgt_idx'),
+                                                        train_loader.dataset, tgt_midi=tgt_midi)
                 stft_steps += 1
             else:
-                stft_loss = torch.zeros((), device=self.device)
+                stft_loss = pitch_loss = torch.zeros((), device=self.device)
 
             # Pitch probe — two signals:
             #   (a) target probe:       z_modified must predict tgt_midi  [pull toward target]
@@ -232,7 +302,8 @@ class DACAdapterTrainer:
             src_probe_loss = src_probs.gather(1, src_class.unsqueeze(1)).squeeze(1).mean()
             probe_loss = tgt_probe_loss + 0.5 * src_probe_loss
 
-            loss = recon_loss + self.probe_weight * probe_loss + self.stft_weight * stft_loss
+            loss = (recon_loss + self.probe_weight * probe_loss + self.stft_weight * stft_loss
+                    + self.pitch_weight * pitch_loss)
 
             if not torch.isfinite(loss):
                 print(f"\n[NaN] batch {batch_idx} loss={loss.item():.4f}")
@@ -259,12 +330,14 @@ class DACAdapterTrainer:
             total_mag_loss   += magnitude_loss.item()
             total_probe_loss += probe_loss.item()
             total_stft_loss  += stft_loss.item()
+            total_pitch_loss += pitch_loss.item()
             num_batches      += 1
 
             pbar.set_postfix({
                 'dir':   f'{direction_loss.item():.4f}',
                 'mag':   f'{magnitude_loss.item():.4f}',
                 'stft':  f'{stft_loss.item():.4f}',
+                'pitch': f'{pitch_loss.item():.4f}',
             })
             self.global_step += 1
             self._log_step({
@@ -276,13 +349,14 @@ class DACAdapterTrainer:
                 'train/tgt_probe_loss': tgt_probe_loss.item(),
                 'train/src_probe_loss': src_probe_loss.item(),
                 'train/stft_loss':      stft_loss.item(),
+                'train/pitch_loss':     pitch_loss.item(),
                 'train/lr':             self.optimizer.param_groups[0]['lr'],
             })
 
         if num_batches == 0:
             return {'loss': float('nan'), 'recon_loss': float('nan'),
                     'direction_loss': float('nan'), 'magnitude_loss': float('nan'),
-                    'probe_loss': float('nan'), 'stft_loss': float('nan')}
+                    'probe_loss': float('nan'), 'stft_loss': float('nan'), 'pitch_loss': float('nan')}
         return {
             'loss':           total_loss       / num_batches,
             'recon_loss':     total_recon_loss / num_batches,
@@ -290,6 +364,7 @@ class DACAdapterTrainer:
             'magnitude_loss': total_mag_loss   / num_batches,
             'probe_loss':     total_probe_loss / num_batches,
             'stft_loss':      total_stft_loss  / max(1, stft_steps),
+            'pitch_loss':     total_pitch_loss / max(1, stft_steps),
         }
 
     # ------------------------------------------------------------------
@@ -306,6 +381,7 @@ class DACAdapterTrainer:
         total_mag_loss   = 0.0
         total_probe_loss = 0.0
         total_stft_loss  = 0.0
+        total_pitch_loss = 0.0
         correct          = 0
         src_correct      = 0
         total_samples    = 0
@@ -324,12 +400,13 @@ class DACAdapterTrainer:
                 tail_weighting=self.tail_weighting,
             )
 
-            if self.stft_weight > 0:
+            if self.audio_terms:
                 # deterministic window per batch so val numbers are comparable
-                stft_loss = self._stft_term(z_modified, tgt_latent, batch.get('tgt_idx'),
-                                            val_loader.dataset, start=(num_batches * 37) % 172)
+                stft_loss, pitch_loss = self._stft_term(z_modified, tgt_latent, batch.get('tgt_idx'),
+                                                        val_loader.dataset, start=(num_batches * 37) % 172,
+                                                        tgt_midi=tgt_midi)
             else:
-                stft_loss = torch.zeros((), device=self.device)
+                stft_loss = pitch_loss = torch.zeros((), device=self.device)
 
             tgt_class      = (tgt_midi - self.midi_offset).long()
             src_class      = (src_midi - self.midi_offset).long()
@@ -338,7 +415,8 @@ class DACAdapterTrainer:
             src_probs      = torch.softmax(probe_logits, dim=-1)
             src_probe_loss = src_probs.gather(1, src_class.unsqueeze(1)).squeeze(1).mean()
             probe_loss     = tgt_probe_loss + 0.5 * src_probe_loss
-            loss           = recon_loss + self.probe_weight * probe_loss + self.stft_weight * stft_loss
+            loss           = (recon_loss + self.probe_weight * probe_loss + self.stft_weight * stft_loss
+                              + self.pitch_weight * pitch_loss)
 
             if not torch.isfinite(loss):
                 continue
@@ -355,12 +433,13 @@ class DACAdapterTrainer:
             total_mag_loss   += magnitude_loss.item()
             total_probe_loss += probe_loss.item()
             total_stft_loss  += stft_loss.item()
+            total_pitch_loss += pitch_loss.item()
             num_batches      += 1
 
         if num_batches == 0:
             return {'loss': float('nan'), 'recon_loss': float('nan'),
                     'direction_loss': float('nan'), 'magnitude_loss': float('nan'),
-                    'probe_loss': float('nan'), 'stft_loss': float('nan'),
+                    'probe_loss': float('nan'), 'stft_loss': float('nan'), 'pitch_loss': float('nan'),
                     'probe_acc': 0.0, 'src_probe_acc': 0.0}
         return {
             'loss':           total_loss       / num_batches,
@@ -369,6 +448,7 @@ class DACAdapterTrainer:
             'magnitude_loss': total_mag_loss   / num_batches,
             'probe_loss':     total_probe_loss / num_batches,
             'stft_loss':      total_stft_loss  / num_batches,
+            'pitch_loss':     total_pitch_loss / num_batches,
             'probe_acc':      correct     / max(1, total_samples),
             'src_probe_acc':  src_correct / max(1, total_samples),
         }
@@ -404,11 +484,13 @@ class DACAdapterTrainer:
                 f"(dir={train_losses['direction_loss']:.4f} "
                 f"mag={train_losses['magnitude_loss']:.4f} "
                 f"stft={train_losses['stft_loss']:.4f} "
+                f"pitch={train_losses['pitch_loss']:.4f} "
                 f"probe={train_losses['probe_loss']:.4f}) | "
                 f"val={val_losses['loss']:.4f} "
                 f"(dir={val_losses['direction_loss']:.4f} "
                 f"mag={val_losses['magnitude_loss']:.4f} "
                 f"stft={val_losses['stft_loss']:.4f} "
+                f"pitch={val_losses['pitch_loss']:.4f} "
                 f"tgt_acc={val_losses['probe_acc']*100:.1f}% "
                 f"src_acc={val_losses['src_probe_acc']*100:.1f}%)"
             )
