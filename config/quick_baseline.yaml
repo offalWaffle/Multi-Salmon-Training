@@ -42,7 +42,7 @@ adversarial:
 data:
   latent_dir: data/vst_latents
   audio_dir: data/vst_piano
-  num_workers: 0
+  num_workers: 4   # 12 -> 18 it/s on a vast.ai 3090 (8 no faster). Linux only: macOS spawns workers that each copy the latent cache
   pin_memory: false
   include_identity_pairs: true   # add src==tgt "do nothing" pairs so injector sees identity
   identity_ratio: 0.1            # ~10% of pairs are identity
