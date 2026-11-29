@@ -73,7 +73,7 @@ NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
 REGISTERS = [('low 21-47', 21, 47), ('mid 48-71', 48, 71), ('high 72-108', 72, 108)]
 INTERVALS = [('0', 0, 0), ('1-2', 1, 2), ('3-7', 3, 7), ('8-12', 8, 12), ('13-24', 13, 24), ('25+', 25, 200)]
 HEADLINE = ['pitch_abs_cents', 'wrong_note', 'octave_error', 'mrstft', 'hf_ratio_err_db',
-            'centroid_err_cents', 'envelope_err_db', 'decay_rate_err_db_s', 'level_err_db']
+            'centroid_err_cents', 'envelope_err_db', 'decay_rate_err_db_s', 'sub_f0_excess_db', 'level_err_db']
 
 
 def midi_name(m):
@@ -161,7 +161,9 @@ class Codec:
 
 
 def load_adapter(path, dac, device, fallback_cfg):
-    ckpt = torch.load(path, map_location=device, weights_only=False)
+    # load on CPU: the file also holds optimiser state (~2/3 of its size), which
+    # must not land on the GPU when many checkpoints are scored at once
+    ckpt = torch.load(path, map_location='cpu', weights_only=False)
     cfg = ckpt.get('config') or fallback_cfg
     m = cfg['model']
     adapter = DACPitchAdapter(dac, inner_dim=m['inner_dim'], num_residual_blocks=m['num_residual_blocks'],
@@ -169,7 +171,9 @@ def load_adapter(path, dac, device, fallback_cfg):
     adapter.stripper.load_state_dict(ckpt['adapter_state_dict'])
     adapter.injector.load_state_dict(ckpt['injector_state_dict'])
     adapter.eval()
-    return adapter, cfg, ckpt.get('epoch', '?')
+    epoch = ckpt.get('epoch', '?')
+    del ckpt
+    return adapter, cfg, epoch
 
 
 def model_latents(adapter, z_src, src_midi, targets, device, batch_size):
@@ -258,6 +262,7 @@ LEGEND = """Metrics (mean; lower |value| is better). All but level_err_db are le
 - mrstft: multi-resolution STFT distance.  hf_ratio_err_db: energy share above 4 kHz (negative = duller / low-pass blur).
 - centroid_err_cents: brightness error.  envelope_err_db: attack/decay envelope error.
 - decay_rate_err_db_s: decay slope error (positive = rings too long, e.g. buzz).  level_err_db: loudness vs the raw WAV.
+- sub_f0_excess_db: extra energy below 0.8 x f0 (positive = spurious low tone / hum).
 codec_ceiling = DAC round trip of the real target (the best a DAC-latent adapter can do). resample = naive sampler stretch."""
 
 

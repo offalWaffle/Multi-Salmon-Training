@@ -20,6 +20,8 @@ Metric guide (lower |value| is better for all):
     decay_rate_err_db_s  error in the fitted decay slope; positive = rings longer
                          than the reference (a stationary "buzz" shows up here)
     level_err_db         raw RMS loudness error, before level matching
+    sub_f0_excess_db     extra energy below 0.8 x f0 vs the reference (positive =
+                         spurious low tone / hum; needs target_hz)
 """
 
 import numpy as np
@@ -179,6 +181,26 @@ def decay_rate_db_per_s(x, sr, hop=512, skip_s=0.1, range_db=60.0):
     return float(np.polyfit(ts[m], seg[m], 1)[0])
 
 
+def sub_f0_excess_db(pred, ref, sr, f0_hz, n_fft=8192, fmin=20.0, analysis_s=1.5):
+    """Excess energy below the fundamental: (pred share - ref share) in dB.
+
+    A real note has almost nothing below 0.8 x f0, so a large positive value
+    means a spurious low tone or rumble (e.g. a learned hum that pYIN reads as
+    an octave error). Shares are of each signal's own total energy.
+    """
+    n = int(analysis_s * sr)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    lo = (freqs >= fmin) & (freqs < 0.8 * f0_hz)
+    if not lo.any():
+        return float('nan')
+
+    def share_db(x):
+        p = (_stft_mag(x[:n], n_fft, n_fft // 4) ** 2).mean(axis=0)
+        return 10.0 * np.log10(p[lo].sum() / (p.sum() + EPS) + 1e-7)   # -70 dB floor
+
+    return float(share_db(pred) - share_db(ref))
+
+
 def compare(pred, ref, sr, target_hz=None):
     """All metrics for one (prediction, reference) pair."""
     pred, ref = _align(pred, ref)
@@ -191,6 +213,7 @@ def compare(pred, ref, sr, target_hz=None):
     out['envelope_err_db'] = envelope_err_db(p, ref)
     out['decay_rate_err_db_s'] = decay_rate_db_per_s(p, sr) - decay_rate_db_per_s(ref, sr)
     if target_hz is not None:
+        out['sub_f0_excess_db'] = sub_f0_excess_db(p, ref, sr, target_hz)
         fp, fr = f0_median_hz(p, sr, target_hz), f0_median_hz(ref, sr, target_hz)
         out['f0_pred_hz'], out['f0_ref_hz'] = fp, fr
         both = np.isfinite(fp) and np.isfinite(fr)

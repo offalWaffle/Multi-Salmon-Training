@@ -55,6 +55,13 @@ class TestMetrics(unittest.TestCase):
         self.assertLess(M.hf_ratio_err_db(dull, bright, SR), -10.0)
         self.assertLess(M.centroid_err_cents(dull, bright, SR), 0.0)
 
+    def test_sub_f0_hum_detected(self):
+        ref = tone(330.0)
+        t = np.arange(len(ref)) / SR
+        hummed = ref + 0.5 * np.max(np.abs(ref)) * np.sin(2 * np.pi * 98.0 * t) * np.exp(-t / 0.5)
+        self.assertLess(abs(M.sub_f0_excess_db(ref, ref, SR, 330.0)), 1e-6)
+        self.assertGreater(M.sub_f0_excess_db(hummed, ref, SR, 330.0), 20.0)
+
     def test_resample_baseline_tuning(self):
         src = tone(220.0, dur=3.0)
         for st in (-7, 2, 12):

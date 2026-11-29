@@ -26,6 +26,10 @@ echo "==> Pulling latents -> /root/mst/data/vst_latents …"
 mkdir -p /root/mst/data/vst_latents
 rclone copy "b2:$B2_BUCKET/vst_latents" /root/mst/data/vst_latents --progress --transfers=16 --fast-list
 
+echo "==> Pulling eval WAVs (held-out pianos, for on-instance audio scoring) …"
+mkdir -p /root/mst/data/raw/synthetic/piano
+rclone copy "b2:$B2_BUCKET/eval_raw" /root/mst/data/raw/synthetic/piano --transfers=16 --fast-list || true
+
 # Persist creds (0600) so train.sh can sync checkpoints to B2.
 cat > /root/.b2.env <<EOF
 B2_KEY_ID=$B2_KEY_ID
@@ -44,4 +48,7 @@ python -c "import torch, dac; print('torch', torch.__version__, '| cuda availabl
 TRAIN=$(ls data/vst_latents/train/sample_*.pt 2>/dev/null | wc -l)
 VAL=$(ls data/vst_latents/val/sample_*.pt 2>/dev/null | wc -l)
 echo "==> Latents ready: $TRAIN train / $VAL val samples"
+EVAL=$(ls data/raw/synthetic/piano/*/*.wav 2>/dev/null | wc -l)
+echo "==> Eval WAVs ready: $EVAL"
 echo "Bootstrap complete. Start training:  bash /root/mst/cloud/train.sh"
+echo "  or the quick experiment pipeline:  tmux new -d -s exp 'bash /root/mst/cloud/quick_experiment.sh'"

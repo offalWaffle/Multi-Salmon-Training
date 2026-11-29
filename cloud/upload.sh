@@ -39,6 +39,16 @@ rm -f "$TARBALL"
 echo "==> Uploading latents -> b2:$B2_BUCKET/vst_latents  (~$(du -sh "$LATENTS" | cut -f1))"
 rclone copy "$LATENTS" "b2:$B2_BUCKET/vst_latents" --progress --transfers=16 --fast-list
 
+# Raw WAVs of the held-out pianos (one velocity), so checkpoints can be scored in
+# the audio domain on the instance (scripts/score_checkpoints.py). ~90 MB/piano.
+EVAL_PIANOS="${EVAL_PIANOS:-German_Concert_for_salmon}"
+EVAL_VEL="${EVAL_VEL:-080}"
+for p in $EVAL_PIANOS; do
+  echo "==> Uploading eval WAVs: $p v$EVAL_VEL -> b2:$B2_BUCKET/eval_raw/$p"
+  rclone copy "$ROOT/data/raw/synthetic/piano/$p" "b2:$B2_BUCKET/eval_raw/$p" \
+      --include "*_v${EVAL_VEL}.wav" --transfers=16 --fast-list
+done
+
 echo
 echo "Done. Code + latents staged in b2://$B2_BUCKET"
 echo "Next:  cloud/provision.sh"

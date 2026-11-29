@@ -295,7 +295,15 @@ class DACPitchPairDataset(Dataset):
             'src_midi':   self._midi[si],
             'tgt_latent': self._crop(self._latents[ti]),
             'tgt_midi':   self._midi[ti],
+            'tgt_idx':    ti,      # index into the latent cache (for cached target audio)
         }
+
+    def cropped_latent(self, i):
+        return self._crop(self._latents[i])
+
+    @property
+    def num_latents(self):
+        return len(self._latents)
 
     def _crop(self, latent):
         T = latent.shape[-1]
@@ -311,6 +319,7 @@ def collate_fn_pairs(batch):
         'src_midi':   torch.tensor([b['src_midi'] for b in batch], dtype=torch.long),
         'tgt_latent': torch.stack([b['tgt_latent'] for b in batch]),
         'tgt_midi':   torch.tensor([b['tgt_midi'] for b in batch], dtype=torch.long),
+        'tgt_idx':    torch.tensor([b['tgt_idx'] for b in batch], dtype=torch.long),
     }
 
 

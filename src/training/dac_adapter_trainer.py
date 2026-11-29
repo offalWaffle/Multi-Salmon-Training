@@ -113,12 +113,61 @@ class DACAdapterTrainer:
         self.stft_weight       = train_cfg.get('stft_loss_weight', 0.0)      # 0 = off
         self.stft_subbatch     = train_cfg.get('stft_decode_subbatch', 4)    # samples decoded/step
         self.tail_weighting    = train_cfg.get('direction_tail_weighting', False)
+        # Cheap STFT loss: decode only a random window of the predicted latent
+        # (plus context frames so the window matches a full decode to ~0.1%),
+        # compare against target audio decoded once and cached. None = decode
+        # the full crop and the target every step (original behaviour).
+        self.stft_window_s     = train_cfg.get('stft_window_s', None)
+        self.stft_context      = train_cfg.get('stft_context_frames', 8)
+        self.stft_every        = max(1, train_cfg.get('stft_every_n_steps', 1))
+        self.stft_cache_target = train_cfg.get('stft_cache_target', True)
+        self._tgt_audio_cache  = {}     # id(dataset) -> [N, samples] fp16 on device
         self.midi_offset       = config.get('midi_offset', 21)  # MIDI 21 = class 0
 
         self.checkpoint_dir = Path(config.get('checkpoint_dir', 'checkpoints/dac_adapter'))
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         self.log_dir = Path(config.get('log_dir', 'logs/dac_adapter'))
         self.log_dir.mkdir(parents=True, exist_ok=True)
+
+    # ------------------------------------------------------------------
+    # STFT loss helpers
+    # ------------------------------------------------------------------
+
+    @torch.no_grad()
+    def _target_audio(self, dataset):
+        """Decode every (cropped) latent of `dataset` once; cached per dataset."""
+        key = id(dataset)
+        if key not in self._tgt_audio_cache:
+            n = dataset.num_latents
+            print(f"Caching decoded target audio for {n} latents ...")
+            chunks = []
+            for i in tqdm(range(0, n, 8), desc="target audio cache"):
+                z = torch.stack([dataset.cropped_latent(j) for j in range(i, min(n, i + 8))]).to(self.device)
+                chunks.append(self.adapter.dac.decode(z)[:, 0].half())
+            self._tgt_audio_cache[key] = torch.cat(chunks)
+        return self._tgt_audio_cache[key]
+
+    def _stft_term(self, z_modified, tgt_latent, tgt_idx, dataset, start=None):
+        """Multi-res STFT loss on the first stft_subbatch items of the batch."""
+        n = min(self.stft_subbatch, z_modified.shape[0])
+        T = z_modified.shape[-1]
+        hop = 512
+        if self.stft_window_s is None:
+            a, w = 0, T
+            pred = self.adapter.dac.decode(z_modified[:n])[:, 0]
+        else:
+            w = min(T, max(1, int(round(self.stft_window_s * 44100 / hop))))
+            a = int(torch.randint(0, T - w + 1, ()).item()) if start is None else min(start, T - w)
+            lo, hi = max(0, a - self.stft_context), min(T, a + w + self.stft_context)
+            pred = self.adapter.dac.decode(z_modified[:n, :, lo:hi])[:, 0]
+            off = (a - lo) * hop
+            pred = pred[:, off:off + w * hop]
+        if self.stft_cache_target and tgt_idx is not None and hasattr(dataset, 'num_latents'):
+            tgt = self._target_audio(dataset)[tgt_idx[:n].to(self.device)].float()[:, a * hop:(a + w) * hop]
+        else:
+            with torch.no_grad():
+                tgt = self.adapter.dac.decode(tgt_latent[:n])[:, 0][:, a * hop:(a + w) * hop]
+        return _multires_stft_loss(pred, tgt)
 
     # ------------------------------------------------------------------
     # Training epoch
@@ -134,6 +183,7 @@ class DACAdapterTrainer:
         total_probe_loss = 0.0
         total_stft_loss  = 0.0
         num_batches      = 0
+        stft_steps       = 0
         src_correct      = 0   # tracked but not printed; used to confirm src suppression
 
         pbar = tqdm(train_loader, desc=f"Epoch {self.epoch}")
@@ -159,15 +209,14 @@ class DACAdapterTrainer:
                 tail_weighting=self.tail_weighting,
             )
 
-            # Multi-resolution STFT loss on a decoded sub-batch. Decodes only
-            # stft_subbatch samples through the frozen DAC to keep activation
-            # memory bounded; the decoded target latent is the HF ceiling.
-            if self.stft_weight > 0:
-                n = min(self.stft_subbatch, z_modified.shape[0])
-                pred_audio = self.adapter.dac.decode(z_modified[:n])
-                with torch.no_grad():
-                    tgt_audio = self.adapter.dac.decode(tgt_latent[:n])
-                stft_loss = _multires_stft_loss(pred_audio, tgt_audio)
+            # Multi-resolution STFT loss on a decoded sub-batch (and, with
+            # stft_window_s, a random time window). The decoded target latent
+            # is the reference: the best a latent adapter can sound.
+            do_stft = self.stft_weight > 0 and self.global_step % self.stft_every == 0
+            if do_stft:
+                stft_loss = self._stft_term(z_modified, tgt_latent, batch.get('tgt_idx'),
+                                            train_loader.dataset)
+                stft_steps += 1
             else:
                 stft_loss = torch.zeros((), device=self.device)
 
@@ -240,7 +289,7 @@ class DACAdapterTrainer:
             'direction_loss': total_dir_loss   / num_batches,
             'magnitude_loss': total_mag_loss   / num_batches,
             'probe_loss':     total_probe_loss / num_batches,
-            'stft_loss':      total_stft_loss  / num_batches,
+            'stft_loss':      total_stft_loss  / max(1, stft_steps),
         }
 
     # ------------------------------------------------------------------
@@ -276,10 +325,9 @@ class DACAdapterTrainer:
             )
 
             if self.stft_weight > 0:
-                n = min(self.stft_subbatch, z_modified.shape[0])
-                pred_audio = self.adapter.dac.decode(z_modified[:n])
-                tgt_audio  = self.adapter.dac.decode(tgt_latent[:n])
-                stft_loss  = _multires_stft_loss(pred_audio, tgt_audio)
+                # deterministic window per batch so val numbers are comparable
+                stft_loss = self._stft_term(z_modified, tgt_latent, batch.get('tgt_idx'),
+                                            val_loader.dataset, start=(num_batches * 37) % 172)
             else:
                 stft_loss = torch.zeros((), device=self.device)
 
