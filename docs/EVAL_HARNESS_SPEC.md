@@ -112,6 +112,9 @@ Lower |value| is better.
 | `envelope_err_db` | mean \|Δ\| of frame-RMS dB (2048/512) over frames within 60 dB of the reference peak | Attack/decay shape |
 | `decay_rate_err_db_s` | difference in the linear dB-vs-time slope fitted from peak + 0.1 s | Dies too fast (−) or rings / buzzes (+) |
 | `level_err_db` | raw RMS ratio before level matching | Loudness across the keyboard |
+| `sub_f0_excess_db` | energy share in [20 Hz, 0.8·f0) of pred minus ref, dB (floor −70 dB), first 1.5 s | Spurious low tone / hum |
+| `pitch_wobble_cents` | RMS of the frame-by-frame pitch track after a linear detrend, 0.1–1.5 s. Each partial up to 6 kHz (≥ −40 dB) is located in the time-averaged spectrum, so stretch is handled, then tracked per frame by parabolic interpolation (FFT 2048–8192 scaled to the note, hop 256), and the partials are power-averaged | Warble / wow |
+| `wobble_excess_cents` | `pitch_wobble_cents` of pred minus ref (real strings beat a little: ~1 cent) | Warble added by the model |
 
 Pitch is measured **relative to the real note, not nominal MIDI**, so a piano's stretch tuning counts
 as correct. The cross-correlation matches the whole (inharmonic) partial pattern, which is robust in the
@@ -198,4 +201,88 @@ Findings:
 - The octave errors at targets 31, 32 and 59 occur from every source while xcorr reads ~0 cents. These
   are probably pYIN locking onto a weak fundamental, not wrong notes.
 
-**Next:** resample-then-correct, and an adversarial loss, measured against the held-out numbers.
+Checkpoint selection: the latent val loss can't pick checkpoints. It kept improving while source C4
+grew a ~98 Hz hum, from epoch 69 on. `scripts/score_checkpoints.py` scores every checkpoint of a run in
+the audio domain and selects by mean MR-STFT, excluding checkpoints whose worst source is > 0.15 above
+the mean. On this run it picks epoch 59 (0.82, worst 0.85) over the lowest-val-loss epoch 80 (0.87,
+worst 1.08).
+
+## 11. Quick-iteration experiments (German Concert held out)
+
+Protocol: a 20-epoch latent-only baseline (`config/quick_baseline.yaml`), then 5-epoch fine-tunes from
+its audio-selected checkpoint, each scanned with `score_checkpoints.py` and the selection given the full
+eval (5 sources x 88 targets). The runs go unattended on vast.ai (`cloud/quick_experiment*.sh`).
+
+### Experiment 1: windowed STFT loss (`output/eval/quick_exp1/`)
+
+The STFT loss decodes a random 0.5 s window (plus 8 context frames, within 0.1% of a full decode) and
+compares it with target audio decoded once and cached. Cost: 9.2 vs 12.2 it/s on the same host.
+
+| | MR-STFT | envelope dB | decay dB/s | centroid cents | HF ratio dB | sub-f0 dB |
+|---|---|---|---|---|---|---|
+| quick baseline (20 ep) | 0.87 | 9.74 | −10.1 | −196 | −2.0 | +5.0 |
+| control (+5 ep, latent only) | 0.85 | 9.44 | −9.8 | −197 | −2.8 | +4.8 |
+| **STFT fine-tune (+5 ep)** | **0.73** | **1.65** | **−1.1** | **−100** | −3.8 | +3.1 |
+
+- The gain comes from the loss, not the extra epochs: the control gained 0.02, the STFT fine-tune 0.14.
+  It also beats the 100-epoch run's best checkpoint (0.82).
+- Envelope and decay are essentially fixed. In the low and mid registers brightness is close (−13 and
+  −31 cents) and the bass boom is gone.
+- The high register is unchanged (0.56 vs 0.55) and still dull (HF ratio −6.9 dB, centroid −208 cents).
+- The 20-epoch schedule avoids the C4 failure: worst source 0.88 vs mean 0.86.
+
+### Pitch warble
+
+By ear the outputs warble. Measured with `pitch_wobble_cents` on the listening set (median, cents RMS):
+real note 0.9, DAC round trip 1.7, baseline 6.8, control 5.6, STFT fine-tune 8.0. The adapter causes it,
+and the magnitude STFT loss (bins of 20–80 Hz) can't see it. Over the full eval (mean
+`wobble_excess_cents`): codec ceiling 1.3, baseline 13.2, STFT fine-tune 20.9. The STFT fine-tune is
+worse in the low and mid registers (29 / 34 vs 24 / 13).
+
+### Experiment 2: per-partial pitch loss (failed; `output/eval/quick_exp2/`)
+
+`_partial_pitch_loss` takes, for each strong target partial, the power-weighted frequency within ±2 bins
+per frame, for pred and target, and penalises the cents gap. It was added to the STFT fine-tune at weight
+1 and 3. Both runs collapsed: MR-STFT 1.87 / 2.27, 97–98% wrong notes, level −9 / −15 dB.
+
+- The loss is sound at its minimum. Against the real target it scores 0.27 for the STFT fine-tune
+  output, ~4 for noise or silence, 1–9 for notes 0.1–7 semitones off, and 3.5 an octave up (so it is
+  non-convex).
+- The model left its basin within ~400 steps: direction loss 0.3 → 0.76 and pitch loss up to ~5, with
+  no recovery. The likely cause is huge, noisy early gradients from dividing by near-zero band power
+  (eps 1e-8). Adam then takes full-size steps in those directions.
+- Lesson: before a full run, test a new audio loss against degenerate outputs, then in a ~10-minute live
+  run that aborts if the latent loss rises.
+- Retry plan: a relative power floor, a capped per-frame gap, weight 0.1–0.3 and LR warm-up.
+
+## 12. Codec ceiling comparison (`scripts/compare_codecs.py`, `output/eval/codec_compare/`)
+
+DAC's round trip has audible artefacts. All 88 German Concert keys at v80 were round-tripped through
+each candidate (first 2 s, vs the original):
+
+| codec | latent | MR-STFT | HF ratio dB | centroid cents | envelope dB | decay dB/s | wobble excess | license |
+|---|---|---|---|---|---|---|---|---|
+| DAC 44k, RVQ 9 (current) | 1024-d @ 86 Hz | 0.37 | −1.2 | −34 | 0.43 | +0.25 | 0.88 | MIT |
+| DAC 44k, no RVQ | 1024-d @ 86 Hz | 0.61 | −6.0 | −158 | 1.52 | −0.65 | 0.68 | MIT |
+| Stable Audio Open VAE | 64-d @ 21.5 Hz | 0.38 | −2.2 | +31 | 0.43 | −0.43 | 0.51 | Stability Community |
+| EAR VAE2 | 128-d @ 25 Hz | 0.53 | −1.7 | −106 | 0.92 | −0.07 | 0.49 | Apache 2.0 |
+| SAME-S | 256-d @ 10.8 Hz | 0.76 | +1.9 | +18 | 0.55 | −0.76 | 0.44 | Stability Community |
+| **SAME-L** | 256-d @ 10.8 Hz | 0.73 | −0.8 | **+6** | 0.64 | −1.10 | **0.02** | Stability Community |
+
+By ear SAME-L is the most faithful, and the metrics agree once MR-STFT is split up. 98% of the bins sit
+more than 50 dB below the peak, and SAME-L's noise floor there differs:
+
+| | spectral convergence | log-mag L1, bins within 50 dB of peak | log-mag L1, quieter bins |
+|---|---|---|---|
+| DAC | 0.13 | 0.30 | 0.94 |
+| SAO VAE | 0.16 | 0.42 | 0.88 |
+| SAME-L | **0.07** | **0.26** | 1.82 |
+
+- DAC without RVQ is worse: the decoder was trained on quantised latents.
+- SAME-L's envelope error is 0.04 / 0.08 dB in the low and mid registers. Its weak spot is the treble,
+  where notes decay too fast (−2.6 dB/s) with an envelope error of 1.4 dB.
+- `mrstft` as defined (floor −100 dB) penalises an inaudible noise floor, so a floor-limited variant is
+  needed before comparing SAME-based models.
+
+**Decision:** move the adapter to SAME-L latents. Then retry the pitch loss there.
+
