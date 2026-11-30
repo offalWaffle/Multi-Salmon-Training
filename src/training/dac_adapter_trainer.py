@@ -10,7 +10,9 @@ Loss: per-frame cosine direction + log-magnitude
   delta to show up as a fixed tonal "buzz" in decay regions.
 
 Pairs share instrument + velocity; only pitch differs (or src == tgt for the
-identity-pair subset). No DAC decoder in the gradient path. No adversarial loss.
+identity-pair subset). No adversarial loss. The codec (DAC or SAME, see
+src/models/codecs.py) is frozen; its decoder is in the gradient path only for the
+optional audio-domain terms (stft_loss_weight / pitch_stability_weight).
 """
 
 import math
@@ -216,25 +218,26 @@ class DACAdapterTrainer:
         """
         n = min(self.stft_subbatch, z_modified.shape[0])
         T = z_modified.shape[-1]
-        hop = 512
+        codec = self.adapter.dac
+        hop = codec.hop
         if self.stft_window_s is None:
             a, w = 0, T
-            pred = self.adapter.dac.decode(z_modified[:n])[:, 0]
+            pred = codec.decode(z_modified[:n])[:, 0]
         else:
-            w = min(T, max(1, int(round(self.stft_window_s * 44100 / hop))))
+            w = min(T, max(1, int(round(self.stft_window_s * codec.sample_rate / hop))))
             a = int(torch.randint(0, T - w + 1, ()).item()) if start is None else min(start, T - w)
             lo, hi = max(0, a - self.stft_context), min(T, a + w + self.stft_context)
-            pred = self.adapter.dac.decode(z_modified[:n, :, lo:hi])[:, 0]
+            pred = codec.decode(z_modified[:n, :, lo:hi])[:, 0]
             off = (a - lo) * hop
             pred = pred[:, off:off + w * hop]
         if self.stft_cache_target and tgt_idx is not None and hasattr(dataset, 'num_latents'):
             tgt = self._target_audio(dataset)[tgt_idx[:n].to(self.device)].float()[:, a * hop:(a + w) * hop]
         else:
             with torch.no_grad():
-                tgt = self.adapter.dac.decode(tgt_latent[:n])[:, 0][:, a * hop:(a + w) * hop]
+                tgt = codec.decode(tgt_latent[:n])[:, 0][:, a * hop:(a + w) * hop]
         zero = pred.new_zeros(())
         stft = _multires_stft_loss(pred, tgt) if self.stft_weight > 0 else zero
-        pitch = (_partial_pitch_loss(pred, tgt, tgt_midi[:n])
+        pitch = (_partial_pitch_loss(pred, tgt, tgt_midi[:n], sr=codec.sample_rate)
                  if self.pitch_weight > 0 and tgt_midi is not None else zero)
         return stft, pitch
 
@@ -403,7 +406,8 @@ class DACAdapterTrainer:
             if self.audio_terms:
                 # deterministic window per batch so val numbers are comparable
                 stft_loss, pitch_loss = self._stft_term(z_modified, tgt_latent, batch.get('tgt_idx'),
-                                                        val_loader.dataset, start=(num_batches * 37) % 172,
+                                                        val_loader.dataset,
+                                                        start=(num_batches * 37) % tgt_latent.shape[-1],
                                                         tgt_midi=tgt_midi)
             else:
                 stft_loss = pitch_loss = torch.zeros((), device=self.device)

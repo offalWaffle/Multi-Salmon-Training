@@ -221,9 +221,12 @@ class DACPitchPairDataset(Dataset):
     """
 
     def __init__(self, latent_dir, duration=2.0, sample_rate=44100, augment=False,
-                 include_identity=True, identity_ratio=0.1, files=None):
+                 include_identity=True, identity_ratio=0.1, files=None, hop=DAC_HOP):
         """
         Args:
+            hop: audio samples per latent frame (DAC 512, SAME 4096; see
+                src/models/codecs.py). Sets how many frames `duration` is.
+                With hop 4096, 2.0 s -> 21 frames (1.95 s).
             files: optional list of latent paths relative to `latent_dir` (from a
                 split manifest, see scripts/make_lopo_split.py). If omitted, every
                 sample_*.pt directly inside `latent_dir` is used.
@@ -233,7 +236,7 @@ class DACPitchPairDataset(Dataset):
             identity_ratio: fraction of total pairs that should be identity.
                 ~0.1 means ~10% identity, ~90% cross-pitch.
         """
-        self.crop_frames = int(duration * sample_rate / DAC_HOP)
+        self.crop_frames = int(duration * sample_rate / hop)
         self.augment = augment
 
         latent_dir = Path(latent_dir)
@@ -325,7 +328,7 @@ def collate_fn_pairs(batch):
 
 def create_pair_dataloader(latent_dir, batch_size=16, duration=2.0, sample_rate=44100,
                            augment=False, num_workers=0, shuffle=True, pin_memory=False,
-                           include_identity=True, identity_ratio=0.1, files=None):
+                           include_identity=True, identity_ratio=0.1, files=None, hop=DAC_HOP):
     from torch.utils.data import DataLoader
     dataset = DACPitchPairDataset(
         latent_dir=latent_dir,
@@ -335,6 +338,7 @@ def create_pair_dataloader(latent_dir, batch_size=16, duration=2.0, sample_rate=
         include_identity=include_identity,
         identity_ratio=identity_ratio,
         files=files,
+        hop=hop,
     )
     return DataLoader(
         dataset,

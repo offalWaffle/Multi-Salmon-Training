@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """
-Pre-compute DAC latents for all audio samples in the dataset.
+Pre-compute codec latents for all audio samples in the dataset.
 This dramatically speeds up training by avoiding re-encoding the same audio every batch.
+
+    --codec dac     DAC 44 kHz, [1024, T] at hop 512 (default; data/vst_latents)
+    --codec same-l  SAME-L, [256, T] at hop 4096 (e.g. data/same_l_latents; CUDA)
+
+Output files keep the input names and point back to their audio via
+'original_audio_path', so split manifests work unchanged for every codec.
 """
 
 import sys
@@ -9,14 +15,13 @@ import torch
 import argparse
 from pathlib import Path
 from tqdm import tqdm
-import dac
 
 # Add project root to path
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 
-def precompute_latents(data_dir, output_dir, device='mps'):
+def precompute_latents(data_dir, output_dir, device='mps', codec='dac'):
     """
     Pre-compute and save DAC latents for all samples in the dataset.
 
@@ -25,13 +30,10 @@ def precompute_latents(data_dir, output_dir, device='mps'):
         output_dir: Directory to save latent files
         device: Device to use for encoding ('mps', 'cuda', or 'cpu')
     """
-    # Load DAC model
-    print("Loading DAC model...")
-    model_path = dac.utils.download(model_type="44khz")
-    dac_model = dac.DAC.load(model_path)
-    dac_model = dac_model.to(device)
-    dac_model.eval()
-    print(f"✓ DAC model loaded on {device}")
+    from src.models.codecs import load_codec
+    print(f"Loading codec {codec} ...")
+    dac_model = load_codec(codec, device=device)
+    print(f"✓ {dac_model.name} loaded on {device} (latent {dac_model.latent_dim}-d, hop {dac_model.hop})")
 
     # Create output directory
     output_dir = Path(output_dir)
@@ -66,9 +68,8 @@ def precompute_latents(data_dir, output_dir, device='mps'):
             # Add batch dimension: [channels, samples] -> [1, channels, samples]
             audio = audio.unsqueeze(0).to(device)
 
-            # Encode to DAC latent
-            z, _, _, _, _ = dac_model.encode(audio)
-            # z is [1, 1024, time]
+            # Encode: z is [1, latent_dim, time]
+            z = dac_model.encode(audio)
 
             # Move to CPU for saving
             z = z.cpu()
@@ -82,7 +83,7 @@ def precompute_latents(data_dir, output_dir, device='mps'):
             # Save latent with same metadata
             output_file = output_dir / audio_file.name
             torch.save({
-                'latent': z.squeeze(0),  # Save as [1024, time]
+                'latent': z.squeeze(0),  # [latent_dim, time]
                 'midi_note': data['midi_note'],
                 'velocity': data['velocity'],
                 'instrument_id': data['instrument_id'],
@@ -118,10 +119,11 @@ def main():
     parser.add_argument('--device', type=str, default='mps',
                        choices=['mps', 'cuda', 'cpu'],
                        help='Device to use for encoding')
+    parser.add_argument('--codec', type=str, default='dac', choices=['dac', 'same-l', 'same-s'])
 
     args = parser.parse_args()
 
-    precompute_latents(args.data_dir, args.output_dir, args.device)
+    precompute_latents(args.data_dir, args.output_dir, args.device, args.codec)
     print("\n✓ Pre-computation complete!")
     print(f"\nNext steps:")
     print(f"1. Update training config to use latent dataset")

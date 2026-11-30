@@ -39,6 +39,13 @@ rm -f "$TARBALL"
 echo "==> Uploading latents -> b2:$B2_BUCKET/vst_latents  (~$(du -sh "$LATENTS" | cut -f1))"
 rclone copy "$LATENTS" "b2:$B2_BUCKET/vst_latents" --progress --transfers=16 --fast-list
 
+# Prepared audio (data/vst_piano, ~1.4 GB), only needed to encode latents with a
+# different codec on the instance (cloud/same_experiment.sh). VST_PIANO=1 to include.
+if [ "${VST_PIANO:-0}" = 1 ]; then
+  echo "==> Uploading prepared audio -> b2:$B2_BUCKET/vst_piano  (~$(du -sh "$ROOT/data/vst_piano" | cut -f1))"
+  rclone copy "$ROOT/data/vst_piano" "b2:$B2_BUCKET/vst_piano" --progress --transfers=16 --fast-list
+fi
+
 # Raw WAVs of the held-out pianos (one velocity), so checkpoints can be scored in
 # the audio domain on the instance (scripts/score_checkpoints.py). ~90 MB/piano.
 EVAL_PIANOS="${EVAL_PIANOS:-German_Concert_for_salmon}"

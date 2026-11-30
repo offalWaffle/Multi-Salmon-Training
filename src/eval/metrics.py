@@ -13,6 +13,11 @@ Metric guide (lower |value| is better for all):
                          (catches octave slips the ±600-cent correlation can't see)
     mrstft               multi-resolution STFT distance (spectral convergence +
                          log-magnitude L1), the same family as the training STFT loss
+    mrstft_audible       the same with the log-magnitude floor at -60 dB re the
+                         reference's peak bin instead of -100 dB, so errors in bins
+                         nobody can hear (decay noise floor, ultrasonic hiss) don't
+                         count. Compares codecs fairly: SAME-L cleans the noise floor,
+                         which plain mrstft scores as a large error
     hf_ratio_err_db      error in the share of energy above 4 kHz - the "low-pass
                          blur" detector (negative = duller than the reference)
     centroid_err_cents   error in energy-weighted spectral centroid (brightness)
@@ -128,12 +133,17 @@ def f0_median_hz(x, sr, expected_hz, analysis_s=1.0):
     return float(np.median(f0)) if len(f0) else float('nan')
 
 
-def mrstft_distance(pred, ref, fft_sizes=(512, 1024, 2048, 4096)):
+def mrstft_distance(pred, ref, fft_sizes=(512, 1024, 2048, 4096), floor_db=100.0):
+    """Spectral convergence + log-magnitude L1, averaged over resolutions.
+
+    Bins below `floor_db` under the reference's loudest bin are lifted to that
+    floor in both signals, so differences down there don't count.
+    """
     total = 0.0
     for n in fft_sizes:
         P, R = _stft_mag(pred, n, n // 4), _stft_mag(ref, n, n // 4)
         sc = np.linalg.norm(R - P) / (np.linalg.norm(R) + EPS)
-        floor = 1e-5 * R.max() + EPS                    # ignore sub-(-100 dB) noise bins
+        floor = 10 ** (-floor_db / 20) * R.max() + EPS
         lm = np.mean(np.abs(np.log(P + floor) - np.log(R + floor)))
         total += sc + lm
     return float(total / len(fft_sizes))
@@ -287,6 +297,7 @@ def compare(pred, ref, sr, target_hz=None):
     p = level_match(pred, ref)
     out['pitch_offset_cents'] = pitch_offset_cents(p, ref, sr)
     out['mrstft'] = mrstft_distance(p, ref)
+    out['mrstft_audible'] = mrstft_distance(p, ref, floor_db=60.0)
     out['hf_ratio_err_db'] = hf_ratio_err_db(p, ref, sr)
     out['centroid_err_cents'] = centroid_err_cents(p, ref, sr)
     out['envelope_err_db'] = envelope_err_db(p, ref)

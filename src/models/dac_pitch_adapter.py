@@ -164,6 +164,12 @@ class DACPitchAdapter(nn.Module):
                  pitch_embed_dim=256, dac_latent_dim=1024):
         super().__init__()
 
+        # `dac_model` is a codec from src/models/codecs.py (DAC or SAME); a raw
+        # dac.DAC is wrapped, so older callers keep working. The attribute keeps
+        # its old name.
+        if not hasattr(dac_model, 'hop'):
+            from .codecs import DACCodec
+            dac_model = DACCodec(dac_model)
         self.dac = dac_model
         for p in self.dac.parameters():
             p.requires_grad_(False)
@@ -184,7 +190,7 @@ class DACPitchAdapter(nn.Module):
         One-shot inference: encode, translate pitch, decode.
 
         Args:
-            audio:            [B, 1, samples] input audio (44.1 kHz)
+            audio:            [B, 1, samples] mono input audio (44.1 kHz)
             src_midi_note:    int or [B] — MIDI note of the source audio
             target_midi_note: int or [B] — desired output MIDI note
 
@@ -193,7 +199,7 @@ class DACPitchAdapter(nn.Module):
         """
         self.eval()
 
-        z_dac, _codes, _latents, _cl, _ql = self.dac.encode(audio)
+        z_dac = self.dac.encode(audio)
         z_timbre, _ = self.stripper(z_dac)
 
         def _to_tensor(note, B, device):

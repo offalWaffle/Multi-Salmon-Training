@@ -64,7 +64,7 @@ def main():
     ap.add_argument('--hum-db', type=float, default=10.0,
                     help='sub_f0_excess_db above this counts as a hum (hum_share column; informational)')
     ap.add_argument('--max-src-gap', type=float, default=0.15,
-                    help='Not selected if worst-source MR-STFT exceeds the mean by more than this')
+                    help='Not selected if worst-source audible MR-STFT exceeds the mean by more than this')
     ap.add_argument('--batch-size', type=int, default=4, help='Decode batch (memory)')
     ap.add_argument('--out-dir', default=None)
     ap.add_argument('--device', default=None)
@@ -102,8 +102,14 @@ def main():
     df = df[df['interval_st'] != 0].copy()
     df['hum'] = (df['sub_f0_excess_db'] > args.hum_db).astype(float)
 
-    by_src = df.groupby(['system', 'src_midi'])['mrstft'].mean().unstack()
+    # Rank by the audible-floor MR-STFT: plain mrstft counts errors 60-100 dB
+    # down (the decay noise floor), which SAME-L removes and DAC adds. Part
+    # files from before the column existed fall back to plain mrstft.
+    if 'mrstft_audible' not in df:
+        df['mrstft_audible'] = df['mrstft']
+    by_src = df.groupby(['system', 'src_midi'])['mrstft_audible'].mean().unstack()
     t = df.groupby('system').agg(
+        mrstft_aud=('mrstft_audible', 'mean'),
         mrstft=('mrstft', 'mean'),
         hum_share=('hum', 'mean'),
         sub_f0_db=('sub_f0_excess_db', 'mean'),
@@ -114,7 +120,7 @@ def main():
         decay_db_s=('decay_rate_err_db_s', 'mean'),
         wobble_c=('wobble_excess_cents', 'median'),
     )
-    t.insert(1, 'worst_src_mrstft', by_src.max(axis=1))
+    t.insert(1, 'worst_src_aud', by_src.max(axis=1))
     t.insert(2, 'worst_src', by_src.idxmax(axis=1))
 
     epochs, val = {}, {}
@@ -123,9 +129,9 @@ def main():
         key = f'model:{p.parent.name}/{p.stem}'
         epochs[key], val[key] = ck.get('epoch'), ck.get('best_val_loss')
     t.insert(0, 'epoch', [epochs.get(s) for s in t.index])
-    t = t.sort_values('mrstft')
+    t = t.sort_values('mrstft_aud')
 
-    ok = t[t['worst_src_mrstft'] - t['mrstft'] <= args.max_src_gap]
+    ok = t[t['worst_src_aud'] - t['mrstft_aud'] <= args.max_src_gap]
     pick = (ok if len(ok) else t).index[0]
     path = next(p for p in ckpts if f'model:{p.parent.name}/{p.stem}' == pick)
 
@@ -145,7 +151,7 @@ def main():
     md = '\n'.join([
         f'# Checkpoint scan: {names}', '',
         f'Sources {args.source_midis}, every {args.target_step} keys, identity items excluded. '
-        f'Sorted by mean MR-STFT. hum_share = items with sub_f0_excess_db > {args.hum_db} dB '
+        f'Sorted by mean audible MR-STFT (bins > 60 dB below the reference peak ignored; plain mrstft alongside). hum_share = items with sub_f0_excess_db > {args.hum_db} dB '
         f'(informational). wobble_c = median pitch-warble excess over the real note, cents. Not selected: worst source > mean + {args.max_src_gap}.', '',
         *lines, '', f'Selected: `{path}`', ''])
     (out_dir / 'ranking.md').write_text(md)

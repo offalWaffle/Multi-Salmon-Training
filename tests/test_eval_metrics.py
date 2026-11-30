@@ -81,6 +81,17 @@ class TestMetrics(unittest.TestCase):
             ref = tone(220.0 * 2 ** (st / 12), dur=2.0)
             self.assertAlmostEqual(M.pitch_offset_cents(y, ref, SR), 0.0, delta=4.0, msg=f'st={st}')
 
+    def test_mrstft_audible_ignores_noise_floor(self):
+        x = tone(220.0)
+        rng = np.random.default_rng(0)
+        hiss = x + 10 ** (-80 / 20) * np.abs(x).max() * rng.standard_normal(len(x))   # 80 dB down
+        fast = M.level_match(tone(220.0, tau=0.12), x)
+        # plain mrstft punishes the inaudible hiss; the audible version barely moves
+        self.assertGreater(M.mrstft_distance(hiss, x), 0.3)
+        self.assertLess(M.mrstft_distance(hiss, x, floor_db=60), 0.05)
+        # an audible fault (much faster decay) still counts
+        self.assertGreater(M.mrstft_distance(fast, x, floor_db=60), 0.3)
 
 if __name__ == '__main__':
     unittest.main()
+

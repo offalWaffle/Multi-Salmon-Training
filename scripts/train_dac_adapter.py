@@ -29,7 +29,7 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from src.data.dac_latent_dataset import create_pair_dataloader
-from src.models.conditioned_dac import load_pretrained_dac
+from src.models.codecs import codec_name, load_codec
 from src.training.dac_adapter_trainer import DACAdapterTrainer
 
 
@@ -72,13 +72,13 @@ def main():
     device = get_device(args.device)
     print(f"Device: {device}")
 
-    # Load frozen DAC
-    print("\nLoading pretrained DAC...")
-    dac_model = load_pretrained_dac(
-        model_type=config['model']['dac_model_type'],
-        device=device,
-    )
-    dac_model.eval()
+    # Load the frozen codec (model.codec: dac | same-l | same-s; default dac)
+    print(f"\nLoading frozen codec {codec_name(config)} ...")
+    dac_model = load_codec(codec_name(config), device=device,
+                           dac_model_type=config['model'].get('dac_model_type', '44khz'))
+    assert dac_model.latent_dim == config['model']['dac_latent_dim'], (
+        f"model.dac_latent_dim {config['model']['dac_latent_dim']} != "
+        f"{dac_model.name} latent dim {dac_model.latent_dim}")
 
     # Build dataloaders
     data_cfg = config['data']
@@ -121,6 +121,7 @@ def main():
         pin_memory=data_cfg.get('pin_memory', False),
         include_identity=include_identity,
         identity_ratio=identity_ratio,
+        hop=dac_model.hop,
     )
     val_loader = create_pair_dataloader(
         latent_dir=val_dir,
@@ -134,6 +135,7 @@ def main():
         pin_memory=data_cfg.get('pin_memory', False),
         include_identity=include_identity,
         identity_ratio=identity_ratio,
+        hop=dac_model.hop,
     )
 
     print(f"  Train batches: {len(train_loader)}")

@@ -5,8 +5,9 @@ Evaluation harness: score adapter checkpoints against ground-truth VST notes.
 For every (piano, velocity, source note, target note) it renders the target with
 each system and compares the result with the real VST recording of that note:
 
-    codec_ceiling   ground-truth target -> DAC encode/decode. The best any adapter
-                    working in DAC latent space can sound. If this fails your bar,
+    codec_ceiling   ground-truth target -> codec encode/decode (DAC or SAME, from
+                    the checkpoints' model.codec). The best any adapter working
+                    in that latent space can sound. If this fails your bar,
                     the representation is the problem, not the adapter.
     resample        the source played faster/slower (a plain sampler). The
                     non-neural baseline the adapter has to beat.
@@ -64,15 +65,14 @@ sys.path.insert(0, str(project_root))
 
 from src.eval.baselines import resample_pitch_shift
 from src.eval.metrics import compare, level_match
-from src.models.conditioned_dac import load_pretrained_dac
+from src.models.codecs import codec_name, load_codec
 from src.models.dac_pitch_adapter import DACPitchAdapter
 
 SR = 44100
-DAC_HOP = 512
 NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
 REGISTERS = [('low 21-47', 21, 47), ('mid 48-71', 48, 71), ('high 72-108', 72, 108)]
 INTERVALS = [('0', 0, 0), ('1-2', 1, 2), ('3-7', 3, 7), ('8-12', 8, 12), ('13-24', 13, 24), ('25+', 25, 200)]
-HEADLINE = ['pitch_abs_cents', 'wrong_note', 'octave_error', 'mrstft', 'hf_ratio_err_db',
+HEADLINE = ['pitch_abs_cents', 'wrong_note', 'octave_error', 'mrstft', 'mrstft_audible', 'hf_ratio_err_db',
             'centroid_err_cents', 'envelope_err_db', 'decay_rate_err_db_s', 'sub_f0_excess_db',
             'wobble_excess_cents', 'level_err_db']
 
@@ -142,7 +142,7 @@ def fit(x, n):
 
 class Codec:
     def __init__(self, dac, device, context_s, crop_frames):
-        self.dac, self.device = dac, device
+        self.dac, self.device = dac, device        # a src/models/codecs.py codec
         self.context = int(context_s * SR)
         self.crop_frames = crop_frames
 
@@ -153,7 +153,7 @@ class Codec:
         peak = np.abs(x).max()
         gain = 0.95 / peak if peak > 0 else 1.0
         audio = torch.from_numpy(x * gain).float().view(1, 1, -1).to(self.device)
-        z, *_ = self.dac.encode(audio)
+        z = self.dac.encode(audio)
         return z[:, :, :self.crop_frames], gain
 
     @torch.no_grad()
@@ -161,11 +161,19 @@ class Codec:
         return self.dac.decode(z)[:, 0].float().cpu().numpy().astype(np.float64)   # [B, N]
 
 
+def checkpoint_config(path, fallback_cfg):
+    ckpt = torch.load(path, map_location='cpu', weights_only=False)
+    return ckpt.get('config') or fallback_cfg
+
+
 def load_adapter(path, dac, device, fallback_cfg):
     # load on CPU: the file also holds optimiser state (~2/3 of its size), which
     # must not land on the GPU when many checkpoints are scored at once
     ckpt = torch.load(path, map_location='cpu', weights_only=False)
     cfg = ckpt.get('config') or fallback_cfg
+    if codec_name(cfg) != dac.name:
+        sys.exit(f'{path} was trained on codec {codec_name(cfg)}, but this run uses {dac.name}: '
+                 f'score checkpoints of different codecs in separate runs')
     m = cfg['model']
     adapter = DACPitchAdapter(dac, inner_dim=m['inner_dim'], num_residual_blocks=m['num_residual_blocks'],
                               pitch_embed_dim=m['pitch_embed_dim'], dac_latent_dim=m['dac_latent_dim']).to(device)
@@ -178,7 +186,7 @@ def load_adapter(path, dac, device, fallback_cfg):
 
 
 def model_latents(adapter, z_src, src_midi, targets, device, batch_size):
-    """Injector output latents [len(targets), 1024, T] for one source latent."""
+    """Injector output latents [len(targets), latent_dim, T] for one source latent."""
     outs = []
     for i in range(0, len(targets), batch_size):
         chunk = targets[i:i + batch_size]
@@ -260,12 +268,12 @@ def to_md(t):
 
 LEGEND = """Metrics (mean; lower |value| is better). All but level_err_db are level-matched first.
 - pitch_abs_cents: |tuning error| vs the real note.  wrong_note: share > 50 cents off.  octave_error: pYIN f0 > 600 cents off.
-- mrstft: multi-resolution STFT distance.  hf_ratio_err_db: energy share above 4 kHz (negative = duller / low-pass blur).
+- mrstft: multi-resolution STFT distance.  mrstft_audible: the same, ignoring bins > 60 dB below the reference peak.  hf_ratio_err_db: energy share above 4 kHz (negative = duller / low-pass blur).
 - centroid_err_cents: brightness error.  envelope_err_db: attack/decay envelope error.
 - decay_rate_err_db_s: decay slope error (positive = rings too long, e.g. buzz).  level_err_db: loudness vs the raw WAV.
 - sub_f0_excess_db: extra energy below 0.8 x f0 (positive = spurious low tone / hum).
 - wobble_excess_cents: pitch warble (RMS cents, detrended, per-partial tracking) minus the real note's.
-codec_ceiling = DAC round trip of the real target (the best a DAC-latent adapter can do). resample = naive sampler stretch."""
+codec_ceiling = codec round trip of the real target (the best an adapter in that latent space can do). resample = naive sampler stretch."""
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +304,8 @@ def parse_args():
     ap.add_argument('--no-resample', action='store_true')
     ap.add_argument('--out-dir', default=None, help='Default: output/eval/<timestamp>')
     ap.add_argument('--device', default=None)
+    ap.add_argument('--codec', default=None, choices=['dac', 'same-l', 'same-s'],
+                    help="Default: the first checkpoint's model.codec (dac if none)")
     return ap.parse_args()
 
 
@@ -304,15 +314,17 @@ def main():
     device = get_device(args.device)
     out_dir = Path(args.out_dir or f'output/eval/{time.strftime("%Y%m%d_%H%M%S")}')
     (out_dir / 'listen').mkdir(parents=True, exist_ok=True)
-    crop_frames = int(args.duration * SR / DAC_HOP)
-    n_samples = crop_frames * DAC_HOP
-
     notes = RawNotes(project_root / args.raw_dir)
     all_pianos = notes.pianos()
     fallback_cfg = yaml.safe_load(open(project_root / args.config))
 
-    print(f'Device {device} | loading DAC ...')
-    dac = load_pretrained_dac(model_type=fallback_cfg['model']['dac_model_type'], device=device)
+    cname = args.codec or (codec_name(checkpoint_config(args.checkpoint[0], fallback_cfg))
+                           if args.checkpoint else 'dac')
+    print(f'Device {device} | loading codec {cname} ...')
+    dac = load_codec(cname, device=device,
+                     dac_model_type=fallback_cfg['model'].get('dac_model_type', '44khz'))
+    crop_frames = int(args.duration * SR / dac.hop)
+    n_samples = crop_frames * dac.hop
     codec = Codec(dac, device, args.context, crop_frames)
 
     models = []
