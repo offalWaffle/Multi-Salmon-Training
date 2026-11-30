@@ -15,7 +15,8 @@ each system and compares the result with the real VST recording of that note:
 
 Inputs mirror training: the first --context seconds (4 s, as in
 prepare_vst_piano.py) are peak-normalised to 0.95, DAC-encoded, and the latent is
-cropped to --duration (2 s = 172 frames). Every output is scaled back by the
+cropped to --duration (default: the checkpoint's training crop; DAC 2 s = 172 frames,
+SAME-L 4 s = 43). Every output is scaled back by the
 inverse of its input gain, so `level_err_db` is the true loudness error vs the raw
 WAV. All other metrics are level-matched first (see src/eval/metrics.py).
 
@@ -176,7 +177,8 @@ def load_adapter(path, dac, device, fallback_cfg):
                  f'score checkpoints of different codecs in separate runs')
     m = cfg['model']
     adapter = DACPitchAdapter(dac, inner_dim=m['inner_dim'], num_residual_blocks=m['num_residual_blocks'],
-                              pitch_embed_dim=m['pitch_embed_dim'], dac_latent_dim=m['dac_latent_dim']).to(device)
+                              pitch_embed_dim=m['pitch_embed_dim'], dac_latent_dim=m['dac_latent_dim'],
+                              dilations=m.get('dilations')).to(device)
     adapter.stripper.load_state_dict(ckpt['adapter_state_dict'])
     adapter.injector.load_state_dict(ckpt['injector_state_dict'])
     adapter.eval()
@@ -297,7 +299,8 @@ def parse_args():
     ap.add_argument('--midi-high', type=int, default=108)
     ap.add_argument('--target-step', type=int, default=1, help='Evaluate every Nth target note')
     ap.add_argument('--listen-targets', nargs='*', type=int, default=[21, 36, 48, 60, 72, 84, 96, 108])
-    ap.add_argument('--duration', type=float, default=2.0, help='Scored window (training crop length)')
+    ap.add_argument('--duration', type=float, default=None,
+                    help="Scored window. Default: the first checkpoint's training crop (audio.duration), else 2.0")
     ap.add_argument('--context', type=float, default=4.0, help='Audio encoded before cropping')
     ap.add_argument('--batch-size', type=int, default=8)
     ap.add_argument('--no-codec-ceiling', action='store_true')
@@ -318,8 +321,10 @@ def main():
     all_pianos = notes.pianos()
     fallback_cfg = yaml.safe_load(open(project_root / args.config))
 
-    cname = args.codec or (codec_name(checkpoint_config(args.checkpoint[0], fallback_cfg))
-                           if args.checkpoint else 'dac')
+    first_cfg = checkpoint_config(args.checkpoint[0], fallback_cfg) if args.checkpoint else None
+    cname = args.codec or (codec_name(first_cfg) if first_cfg else 'dac')
+    if args.duration is None:
+        args.duration = float((first_cfg or {}).get('audio', {}).get('duration', 2.0))
     print(f'Device {device} | loading codec {cname} ...')
     dac = load_codec(cname, device=device,
                      dac_model_type=fallback_cfg['model'].get('dac_model_type', '44khz'))

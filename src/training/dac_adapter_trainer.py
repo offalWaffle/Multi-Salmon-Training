@@ -151,6 +151,7 @@ class DACAdapterTrainer:
             num_residual_blocks=model_cfg['num_residual_blocks'],
             pitch_embed_dim=model_cfg['pitch_embed_dim'],
             dac_latent_dim=model_cfg['dac_latent_dim'],
+            dilations=model_cfg.get('dilations'),
         ).to(device)
 
         train_cfg = config['training']

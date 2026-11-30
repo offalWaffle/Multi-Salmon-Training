@@ -101,6 +101,7 @@ def load_adapter(config, checkpoint_path, dac_model, device):
         num_residual_blocks=model_cfg['num_residual_blocks'],
         pitch_embed_dim=model_cfg['pitch_embed_dim'],
         dac_latent_dim=model_cfg['dac_latent_dim'],
+        dilations=model_cfg.get('dilations'),
     ).to(device)
 
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)

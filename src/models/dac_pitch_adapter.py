@@ -111,14 +111,18 @@ class PitchInjector(nn.Module):
     DILATIONS = [1, 2, 4, 8, 16, 32]
 
     def __init__(self, dac_latent_dim=1024, inner_dim=512,
-                 num_residual_blocks=6, pitch_embed_dim=256):
+                 num_residual_blocks=6, pitch_embed_dim=256, dilations=None):
+        """dilations: per-block dilation list (cycled if shorter than
+        num_residual_blocks). Default DILATIONS suits DAC's 172-frame crops; for
+        SAME's 10.8 Hz frames use a shorter reach, e.g. [1, 2, 4, 8, 1, 2]
+        (receptive field 73 frames vs 253), so taps don't land in zero padding."""
         super().__init__()
         self.src_embed = SinusoidalPitchEmbedding(embed_dim=pitch_embed_dim)
         self.tgt_embed = SinusoidalPitchEmbedding(embed_dim=pitch_embed_dim)
         cond_dim = pitch_embed_dim * 2          # concatenated src + tgt embeddings
         self.proj_in  = nn.Conv1d(dac_latent_dim, inner_dim, 1)
 
-        dilations = self.DILATIONS
+        dilations = list(dilations or self.DILATIONS)
         # Cycle the dilation list if num_residual_blocks > len(DILATIONS)
         dilations = [dilations[i % len(dilations)] for i in range(num_residual_blocks)]
         self.blocks = nn.ModuleList([
@@ -161,7 +165,7 @@ class DACPitchAdapter(nn.Module):
     """
 
     def __init__(self, dac_model, inner_dim=512, num_residual_blocks=6,
-                 pitch_embed_dim=256, dac_latent_dim=1024):
+                 pitch_embed_dim=256, dac_latent_dim=1024, dilations=None):
         super().__init__()
 
         # `dac_model` is a codec from src/models/codecs.py (DAC or SAME); a raw
@@ -176,7 +180,7 @@ class DACPitchAdapter(nn.Module):
 
         self.stripper = PitchStripper(dac_latent_dim, inner_dim, num_residual_blocks)
         self.injector = PitchInjector(dac_latent_dim, inner_dim, num_residual_blocks,
-                                      pitch_embed_dim)
+                                      pitch_embed_dim, dilations=dilations)
         self.probe    = PitchProbe(dac_latent_dim, num_classes=88)
 
     def forward(self, z_dac, src_midi, tgt_midi):
