@@ -302,6 +302,9 @@ def parse_args():
     ap.add_argument('--duration', type=float, default=None,
                     help="Scored window. Default: the first checkpoint's training crop (audio.duration), else 2.0")
     ap.add_argument('--context', type=float, default=4.0, help='Audio encoded before cropping')
+    ap.add_argument('--score-window', type=float, default=None,
+                    help='Score only the first N s of each output (default: the whole --duration crop). '
+                         'Lets a model fed 4 s be compared with DAC models scored on 2 s')
     ap.add_argument('--batch-size', type=int, default=8)
     ap.add_argument('--no-codec-ceiling', action='store_true')
     ap.add_argument('--no-resample', action='store_true')
@@ -330,6 +333,7 @@ def main():
                      dac_model_type=fallback_cfg['model'].get('dac_model_type', '44khz'))
     crop_frames = int(args.duration * SR / dac.hop)
     n_samples = crop_frames * dac.hop
+    n_score = min(n_samples, int(args.score_window * SR)) if args.score_window else n_samples
     codec = Codec(dac, device, args.context, crop_frames)
 
     models = []
@@ -437,7 +441,7 @@ def main():
                        'piano_in_train': (piano in sys_train[base]) if base in sys_train else None}
                 if anchor_mode:
                     row['anchors'] = '-'.join(str(a) for a in srcs)
-                row.update(compare(pred, ref, SR, target_hz=midi_hz(t)))
+                row.update(compare(pred[:n_score], ref[:n_score], SR, target_hz=midi_hz(t)))
                 rows.append(row)
             if t in args.listen_targets:
                 listen_dir.mkdir(parents=True, exist_ok=True)
@@ -462,7 +466,7 @@ def main():
                  else '## By interval size (semitones)')
     md = [f'# Adapter evaluation  ({time.strftime("%Y-%m-%d %H:%M")})', '',
           f'Pianos: {", ".join(pianos)}  |  velocities {args.velocities}  |  {src_desc}  '
-          f'|  targets {args.midi_low}-{args.midi_high} step {args.target_step}  |  window {args.duration}s', '',
+          f'|  targets {args.midi_low}-{args.midi_high} step {args.target_step}  |  window {args.duration}s (scored {n_score / SR:.2f}s)', '',
           LEGEND, '', '## By system', '', to_md(by_sys), '',
           '## By target register', '', to_md(by_reg), '',
           int_title, '', to_md(by_int), '']

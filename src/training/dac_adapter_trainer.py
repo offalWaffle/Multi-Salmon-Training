@@ -187,6 +187,12 @@ class DACAdapterTrainer:
         self.stft_cache_target = train_cfg.get('stft_cache_target', True)
         self._tgt_audio_cache  = {}     # id(dataset) -> [N, samples] fp16 on device
         self.midi_offset       = config.get('midi_offset', 21)  # MIDI 21 = class 0
+        # Random crop length: each training batch is cut to a random length
+        # between random_crop_min_s and the full crop (start kept at the onset),
+        # so the adapter can't rely on one fixed window length. A model trained
+        # only on 43-frame SAME-L crops collapsed when fed 21 (78% octave errors).
+        # None = off. Validation always uses the full crop.
+        self.random_crop_min_s = train_cfg.get('random_crop_min_s', None)
 
         self.checkpoint_dir = Path(config.get('checkpoint_dir', 'checkpoints/dac_adapter'))
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -271,6 +277,13 @@ class DACAdapterTrainer:
             if not torch.isfinite(src_latent).all() or not torch.isfinite(tgt_latent).all():
                 print(f"\n[skip] NaN/Inf in latent at batch {batch_idx}")
                 continue
+
+            if self.random_crop_min_s:
+                T = src_latent.shape[-1]
+                codec = self.adapter.dac
+                lo = min(T, max(1, int(self.random_crop_min_s * codec.sample_rate / codec.hop)))
+                L = int(torch.randint(lo, T + 1, ()).item())
+                src_latent, tgt_latent = src_latent[..., :L], tgt_latent[..., :L]
 
             # Stripper stays near-identity (no gradient source)
             with torch.no_grad():
