@@ -82,11 +82,11 @@ log "baselines done: 512 $(grep 'Best val loss' logs_run/same_4s_long.out | tail
 sync_all
 
 # ---- 3. STFT fine-tunes in parallel --------------------------------------------------------------
-log "step 3: STFT fine-tunes (3 epochs, in parallel) from each best_model"
-train same_4s_long_stft config/quick_same_4s_long_stft.yaml --init-from checkpoints/quick_same_4s_long/best_model.pt & P1=$!
-train same_4s_long_w768_stft config/quick_same_4s_long_w768_stft.yaml --init-from checkpoints/quick_same_4s_long_w768/best_model.pt & P2=$!
-wait $P1 || fail "same_4s_long_stft training"
-wait $P2 || fail "same_4s_long_w768_stft training"
+log "step 3: STFT fine-tunes (3 epochs each, one after the other: two SAME-L decoders do not fit in 24 GB)"
+train same_4s_long_stft config/quick_same_4s_long_stft.yaml --init-from checkpoints/quick_same_4s_long/best_model.pt \
+  || fail "same_4s_long_stft training"
+train same_4s_long_w768_stft config/quick_same_4s_long_w768_stft.yaml --init-from checkpoints/quick_same_4s_long_w768/best_model.pt \
+  || fail "same_4s_long_w768_stft training"
 log "fine-tunes done"
 sync_all
 
