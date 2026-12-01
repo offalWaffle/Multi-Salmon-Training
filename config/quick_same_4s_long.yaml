@@ -1,0 +1,54 @@
+# Long SAME-L baseline: config/quick_same_4s.yaml trained 70 epochs instead of 20.
+# At 20 the val loss was still falling ~5 percent per epoch mid-run; it only flattened
+# as the cosine LR schedule ran out. Run by cloud/same_experiment5.sh:
+#   python scripts/train_dac_adapter.py --config config/quick_same_4s_long.yaml \
+#       --split config/splits/lopo_german_concert.json --run-name same_4s_long
+model:
+  inner_dim: 512
+  num_residual_blocks: 6
+  pitch_embed_dim: 256
+  codec: same-l           # dac | same-l | same-s
+  dac_latent_dim: 256      # codec latent channels (name kept for old checkpoints)
+  dac_model_type: "44khz"  # unused for SAME
+
+audio:
+  sample_rate: 44100
+  duration: 4.0  # the whole prepared note (43 SAME-L frames); 2 s was only a DAC-era speed limit
+
+training:
+  batch_size: 16  # DAC decoder removed from gradient path; memory is now latent-only
+  learning_rate: 3.0e-4
+  min_lr: 1.0e-6
+  num_epochs: 70   # cosine LR schedule completes in 70 epochs
+  reconstruction_weight: 1.0
+  gradient_clip: 1.0
+  pitch_probe_weight: 0.0   # auxiliary pitch classification loss weight
+  magnitude_loss_weight: 0.1  # weight on log-magnitude term relative to cosine direction
+  # Multi-res STFT loss on a decoded sub-batch — restores HF detail the latent
+  # loss is blind to (fixes the low-pass blur in translated notes). Puts the DAC
+  # decoder back in the gradient path for stft_decode_subbatch samples/step, so
+  # run on a CUDA GPU (24 GB), not MPS. Set weight 0 to disable.
+  stft_loss_weight: 0.0
+  stft_decode_subbatch: 4
+  # Weight per-frame cosine-direction loss by target magnitude so near-silent
+  # decay frames (ill-defined direction) stop fitting noise → fixes tail buzz.
+  direction_tail_weighting: false
+
+midi_offset: 21  # MIDI note 21 (A0) = class 0 for the pitch probe
+
+adversarial:
+  enabled: false
+
+data:
+  latent_dir: data/same_l_latents
+  audio_dir: data/vst_piano
+  num_workers: 4   # 12 -> 18 it/s on a vast.ai 3090 (8 no faster). Linux only: macOS spawns workers that each copy the latent cache
+  pin_memory: false
+  include_identity_pairs: true   # add src==tgt "do nothing" pairs so injector sees identity
+  identity_ratio: 0.1            # ~10% of pairs are identity
+
+checkpoint:
+  save_every_n_epochs: 7   # 10 checkpoints for scripts/score_checkpoints.py
+
+checkpoint_dir: checkpoints/quick
+log_dir: logs/quick
