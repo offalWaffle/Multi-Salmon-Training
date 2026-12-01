@@ -9,8 +9,23 @@ Metric guide (lower |value| is better for all):
     pitch_offset_cents   fine tuning error vs the reference, from cross-correlating
                          log-frequency spectra (robust to inharmonicity because the
                          stretched partials of the reference are matched as a whole)
-    octave_error         pYIN median f0 differs from the reference by > 600 cents
-                         (catches octave slips the ±600-cent correlation can't see)
+    octave_error         octave slip from the harmonic structure (needs target_hz):
+                         down = a sub-octave series (energy midway between partials)
+                         within 10 dB of the partials, > 10 dB above the reference's
+                         and 6 dB over the broadband level; up = the odd partials
+                         > 15 dB under the even ones and > 15 dB weaker relative to
+                         them than in the reference (needs >= 4 partials below
+                         16 kHz). Full sample rate, so unlike
+                         pYIN it works at the top of the keyboard
+    octave_error_pyin    the old check: pYIN median f0 > 600 cents from the
+                         reference's. Unreliable above ~note 100 (16 kHz analysis)
+                         and on notes with weak odd partials (e.g. G1/G#1)
+    interpartial_excess_db  energy at the 1/4 and 3/4 points between partials vs
+                         the partials, pred minus ref: broadband noise / smear
+                         between partials (hiss, roughness). Positive = noisier
+    subharmonic_excess_db   energy midway between partials minus that at the 1/4
+                         points, pred minus ref: a sub-octave TONE (f0/2 series)
+                         beyond the broadband noise. Positive = growl / octave-down
     mrstft               multi-resolution STFT distance (spectral convergence +
                          log-magnitude L1), the same family as the training STFT loss
     mrstft_audible       the same with the log-magnitude floor at -60 dB re the
@@ -290,6 +305,79 @@ def pitch_wobble_cents(x, sr, f0_hz, **kw):
     return float(np.sqrt(np.mean(resid ** 2)))
 
 
+# ---------------------------------------------------------------------------
+# harmonic structure: energy between partials, octave check
+# ---------------------------------------------------------------------------
+
+def harmonic_structure(x, sr, f0_hz, start_s=0.05, end_s=1.0, fmax=16000.0, max_partials=10):
+    """Energy between the partials, relative to the partials, over start_s..end_s.
+
+    Partials are located as the spectral peak near k x f0 (searching +-0.25 f0 around
+    the last one found + f0, so piano inharmonicity is followed). Between each pair
+    of neighbours (and between 0 Hz and partial 1) it reads the peak power at the
+    midpoint ("half", where a sub-octave series f0/2, 3f0/2, ... sits) and at the
+    1/4 and 3/4 points ("quarter", broadband noise / smear only). Returns dB:
+        half_db, quarter_db  between-partial power vs partial power (sums)
+        odd_even_db          odd vs even partials (very low = sounds an octave up)
+        n_partials           partials used (below fmax)
+    """
+    from scipy.signal import get_window
+    nan = dict(half_db=np.nan, quarter_db=np.nan, odd_even_db=np.nan, n_partials=0)
+    # Blackman-Harris (-92 dB sidelobes): a Hann window leaks enough partial energy
+    # into the 1/4 points of low notes to hide a -70 dB noise floor. Low notes need
+    # a long FFT to resolve f0/4 spacing; they also ring long enough to fill it.
+    n_fft = 65536 if f0_hz < 40 else 32768 if f0_hz < 120 else 16384
+    end_s = max(end_s, start_s + n_fft / sr)
+    seg = np.asarray(x[int(start_s * sr):int(end_s * sr)], dtype=np.float64)
+    K = int(min(max_partials, fmax / f0_hz))
+    if K < 1 or rms(seg) < 1e-5:
+        return nan
+    win = get_window('blackmanharris', n_fft)
+    P = (np.abs(np.fft.rfft(_frames(seg, n_fft, n_fft // 4) * win, axis=1)) ** 2).mean(axis=0)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    bin_hz = sr / n_fft
+
+    def peak_near(f, half_width):
+        m = np.abs(freqs - f) <= max(half_width, 4 * bin_hz)   # BH main lobe: +-4 bins
+        return (P[m].max(), freqs[m][np.argmax(P[m])]) if m.any() else (0.0, f)
+
+    partials, pos, prev = [], [], 0.0
+    for _ in range(K):
+        p, f = peak_near(prev + f0_hz, 0.25 * f0_hz)
+        partials.append(p); pos.append(f); prev = f
+    edges = [0.0] + pos
+    w = 0.05 * f0_hz
+    half = sum(peak_near(0.5 * (a + b), w)[0] for a, b in zip(edges[:-1], edges[1:]))
+    quarter = 0.5 * sum(peak_near(a + q * (b - a), w)[0]
+                        for a, b in zip(edges[:-1], edges[1:]) for q in (0.25, 0.75))
+    H = np.array(partials)
+    db = lambda v: 10.0 * np.log10(v + EPS ** 2)
+    return dict(half_db=db(half) - db(H.sum()), quarter_db=db(quarter) - db(H.sum()),
+                odd_even_db=db(H[0::2].sum()) - db(H[1::2].sum()) if K >= 2 else np.nan,
+                n_partials=K)
+
+
+def harmonic_metrics(pred, ref, sr, f0_hz):
+    """Between-partial and octave metrics of pred vs ref (see compare())."""
+    hp, hr = harmonic_structure(pred, sr, f0_hz), harmonic_structure(ref, sr, f0_hz)
+    out = {'interpartial_excess_db': hp['quarter_db'] - hr['quarter_db'],
+           'subharmonic_excess_db': (hp['half_db'] - hp['quarter_db']) - (hr['half_db'] - hr['quarter_db'])}
+    if not (np.isfinite(hp['half_db']) and np.isfinite(hr['half_db'])):
+        out['octave_error'] = np.nan
+        return out
+    # down: a sub-octave series about as strong as the partials, where the real note
+    # has none, and a TONE (midpoints 6 dB over the 1/4 points), not broadband noise
+    down = (hp['half_db'] > -10.0 and hp['half_db'] - hr['half_db'] > 10.0
+            and hp['half_db'] - hp['quarter_db'] > 6.0)
+    # up: the odd partials collapse to near nothing (needs >= 4 partials below 16 kHz:
+    # targets up to ~4 kHz). Not just even-heavy: resampling a low note keeps its
+    # odd partials ~6 dB under the even ones at the right pitch
+    up = (hp['n_partials'] >= 4 and np.isfinite(hp['odd_even_db'])
+          and hp['odd_even_db'] < -15.0 and hr['odd_even_db'] - hp['odd_even_db'] > 15.0)
+    out['octave_error'] = float(down or up)
+    return out
+
+
 def compare(pred, ref, sr, target_hz=None):
     """All metrics for one (prediction, reference) pair."""
     pred, ref = _align(pred, ref)
@@ -311,7 +399,8 @@ def compare(pred, ref, sr, target_hz=None):
         out['f0_pred_hz'], out['f0_ref_hz'] = fp, fr
         both = np.isfinite(fp) and np.isfinite(fr)
         pyin_cents = 1200.0 * np.log2(fp / fr) if both else float('nan')
-        out['octave_error'] = float(abs(pyin_cents) > 600.0) if both else float('nan')
+        out['octave_error_pyin'] = float(abs(pyin_cents) > 600.0) if both else float('nan')
+        out.update(harmonic_metrics(p, ref, sr, target_hz))
         # High notes keep only a few partials below Nyquist, so the spectral
         # cross-correlation can lock partial k onto k+1 (e.g. 5:4 = 386 cents).
         # pYIN is coarser (10-cent bins) but can't make that mistake: if the two

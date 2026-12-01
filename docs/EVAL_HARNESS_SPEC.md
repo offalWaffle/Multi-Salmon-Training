@@ -105,7 +105,10 @@ Lower |value| is better.
 |---|---|---|
 | `pitch_offset_cents` | Argmax (parabolic-refined) of the cross-correlation of time-averaged log-magnitude spectra on a 5-cent log-frequency grid, 25 Hz–20 kHz, first 1.5 s, lag ±600 cents. Falls back to the pYIN difference when the two disagree by > 100 cents. | Out of tune |
 | `wrong_note` | share with \|pitch offset\| > 50 cents | Wrong key |
-| `octave_error` | pYIN median f0 (16 kHz, search 1/2.2×–2.2× target) differs > 600 cents from the reference's | Octave slip |
+| `octave_error` | From the harmonic structure at full sample rate, 0.05–1.0 s (Blackman-Harris, FFT 16k–64k by register). Partials 1–10 below 16 kHz are found as peaks near k·f0 (following inharmonicity). **Down**: power midway between partials within 10 dB of the partials, > 10 dB above the reference's, and 6 dB above the 1/4-point level (a tone, not noise). **Up**: odd partials > 15 dB under the even ones and > 15 dB weaker relative to them than in the reference (≥ 4 partials, so targets up to ~4 kHz) | Octave slip |
+| `octave_error_pyin` | the previous check: pYIN median f0 (16 kHz, search 1/2.2×–2.2× target) > 600 cents from the reference's. Kept in `per_item.csv` only: it false-alarms above ~note 100 (few partials survive 16 kHz) and on notes with weak odd partials (G1/G♯1, odd −9 dB). On the experiment-5 listen set it flagged 12% of SAME-L codec round trips | — |
+| `interpartial_excess_db` | power at the 1/4 and 3/4 points between neighbouring partials vs the partials, pred minus ref, dB (same analysis as `octave_error`) | Hiss / roughness between partials |
+| `subharmonic_excess_db` | (midpoint minus 1/4-point level) of pred minus that of ref: a sub-octave series f0/2, 3f0/2, … standing above the broadband noise | Growl / octave-down tone |
 | `mrstft` | mean over FFT 512/1024/2048/4096 of spectral convergence + log-magnitude L1 (floor −100 dB re peak) | Overall spectral distance |
 | `hf_ratio_err_db` | difference in energy share above 4 kHz | Low-pass blur (negative = duller) |
 | `centroid_err_cents` | energy-weighted mean spectral centroid ratio | Brightness |

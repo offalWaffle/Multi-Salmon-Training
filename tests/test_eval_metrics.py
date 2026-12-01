@@ -92,6 +92,67 @@ class TestMetrics(unittest.TestCase):
         # an audible fault (much faster decay) still counts
         self.assertGreater(M.mrstft_distance(fast, x, floor_db=60), 0.3)
 
+    # --- harmonic structure: octave check, noise between partials, sub-octave tone ---
+
+    @staticmethod
+    def _floor(x, db=-70.0, seed=0):
+        """A real recording's noise floor, so 'excess' is measured against something."""
+        rng = np.random.default_rng(seed)
+        return x + 10 ** (db / 20) * np.abs(x).max() * rng.standard_normal(len(x))
+
+    def test_harmonic_octave_errors(self):
+        ref = self._floor(tone(440.0))
+        for pred, want, why in [(self._floor(tone(220.0), seed=1), 1.0, 'octave down'),
+                                (self._floor(tone(880.0), seed=1), 1.0, 'octave up'),
+                                (self._floor(tone(440.0), seed=1), 0.0, 'same note')]:
+            m = M.compare(pred, ref, SR, target_hz=440.0)
+            self.assertEqual(m['octave_error'], want, why)
+        # top of the keyboard: no false alarm where pYIN breaks down
+        top = self._floor(tone(4186.0, n_partials=4))
+        self.assertEqual(M.compare(self._floor(tone(4186.0, n_partials=4), seed=1), top, SR,
+                                   target_hz=4186.0)['octave_error'], 0.0)
+
+    def test_weak_odd_partials_not_octave_error(self):
+        # like the real G1/G#1: odd partials ~9 dB under the even ones; a further
+        # 3 dB loss must not read as an octave up
+        def weak_odd(f0, odd_db):
+            t = np.arange(2 * SR) / SR
+            x = sum((10 ** (odd_db / 20) if k % 2 else 1.0) * np.sin(2 * np.pi * k * f0 * t) / k
+                    for k in range(1, 13))
+            return self._floor(0.5 * x * np.exp(-t / 0.5) / np.abs(x).max())
+        m = M.compare(weak_odd(49.0, -12.0), weak_odd(49.0, -9.0), SR, target_hz=49.0)
+        self.assertEqual(m['octave_error'], 0.0)
+        # a resampled low note: even-heavy (odd -6 dB) where the real note is odd-heavy
+        m = M.compare(weak_odd(523.0, -6.0), weak_odd(523.0, +15.0), SR, target_hz=523.0)
+        self.assertEqual(m['octave_error'], 0.0)
+
+    def test_loud_noise_not_octave_down(self):
+        # broadband noise nearly as loud as the partials is noise, not a sub-octave tone
+        ref = self._floor(tone(1760.0))
+        m = M.compare(self._floor(tone(1760.0), db=-12.0, seed=1), ref, SR, target_hz=1760.0)
+        self.assertEqual(m['octave_error'], 0.0)
+        self.assertGreater(m['interpartial_excess_db'], 30.0)
+
+    def test_interpartial_noise_detected(self):
+        for f0 in (55.0, 440.0, 1760.0):
+            ref = self._floor(tone(f0))
+            noisy = self._floor(tone(f0), db=-35.0, seed=1)
+            m = M.compare(noisy, ref, SR, target_hz=f0)
+            self.assertGreater(m['interpartial_excess_db'], 15.0, f'f0={f0}')
+            self.assertLess(abs(m['subharmonic_excess_db']), 5.0, f'f0={f0}: noise is not a tone')
+            self.assertEqual(m['octave_error'], 0.0, f'f0={f0}')
+            same = M.compare(self._floor(tone(f0), seed=1), ref, SR, target_hz=f0)
+            self.assertLess(abs(same['interpartial_excess_db']), 3.0, f'f0={f0}')
+
+    def test_subharmonic_tone_detected(self):
+        for f0 in (55.0, 440.0):
+            ref = self._floor(tone(f0))
+            growl = self._floor(tone(f0) + 0.1 * tone(f0 / 2), seed=1)   # f0/2 series ~20 dB down
+            m = M.compare(growl, ref, SR, target_hz=f0)
+            self.assertGreater(m['subharmonic_excess_db'], 10.0, f'f0={f0}')
+            self.assertEqual(m['octave_error'], 0.0, f'f0={f0}: too weak to change the pitch')
+
+
 if __name__ == '__main__':
     unittest.main()
 

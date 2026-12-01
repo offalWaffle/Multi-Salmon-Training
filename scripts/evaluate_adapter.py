@@ -75,7 +75,7 @@ REGISTERS = [('low 21-47', 21, 47), ('mid 48-71', 48, 71), ('high 72-108', 72, 1
 INTERVALS = [('0', 0, 0), ('1-2', 1, 2), ('3-7', 3, 7), ('8-12', 8, 12), ('13-24', 13, 24), ('25+', 25, 200)]
 HEADLINE = ['pitch_abs_cents', 'wrong_note', 'octave_error', 'mrstft', 'mrstft_audible', 'hf_ratio_err_db',
             'centroid_err_cents', 'envelope_err_db', 'decay_rate_err_db_s', 'sub_f0_excess_db',
-            'wobble_excess_cents', 'level_err_db']
+            'interpartial_excess_db', 'subharmonic_excess_db', 'wobble_excess_cents', 'level_err_db']
 
 
 def midi_name(m):
@@ -269,11 +269,12 @@ def to_md(t):
 
 
 LEGEND = """Metrics (mean; lower |value| is better). All but level_err_db are level-matched first.
-- pitch_abs_cents: |tuning error| vs the real note.  wrong_note: share > 50 cents off.  octave_error: pYIN f0 > 600 cents off.
+- pitch_abs_cents: |tuning error| vs the real note.  wrong_note: share > 50 cents off.  octave_error: octave slip from the harmonic structure (sub-octave series, or odd partials gone; octave_error_pyin in per_item.csv is the old pYIN check).
 - mrstft: multi-resolution STFT distance.  mrstft_audible: the same, ignoring bins > 60 dB below the reference peak.  hf_ratio_err_db: energy share above 4 kHz (negative = duller / low-pass blur).
 - centroid_err_cents: brightness error.  envelope_err_db: attack/decay envelope error.
 - decay_rate_err_db_s: decay slope error (positive = rings too long, e.g. buzz).  level_err_db: loudness vs the raw WAV.
 - sub_f0_excess_db: extra energy below 0.8 x f0 (positive = spurious low tone / hum).
+- interpartial_excess_db: broadband energy between the partials vs the real note (positive = hiss / roughness).  subharmonic_excess_db: a sub-octave tone midway between partials, beyond that noise (positive = growl).
 - wobble_excess_cents: pitch warble (RMS cents, detrended, per-partial tracking) minus the real note's.
 codec_ceiling = codec round trip of the real target (the best an adapter in that latent space can do). resample = naive sampler stretch."""
 
