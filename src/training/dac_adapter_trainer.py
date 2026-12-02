@@ -139,6 +139,43 @@ def _partial_pitch_loss(pred_audio, tgt_audio, tgt_midi, sr=44100, max_partials=
     return total / max(1, count)
 
 
+class DivergenceGuard:
+    """Stops a run whose loss has blown up and is not coming back.
+
+    Tracks a slow EMA of a loss (the STFT term). A step is "high" when the loss
+    exceeds ratio x the EMA; the EMA is frozen during a high streak so the
+    blow-up cannot raise its own baseline. patience consecutive high steps ->
+    diverged. onset_step is the first step of that streak: checkpoints saved
+    from then on are suspect. Experiment 7 went from STFT ~1.0 to 3.7 in 5 steps
+    and never recovered; single-batch spikes recover within a step or two.
+    """
+
+    def __init__(self, ratio=2.0, patience=50, ema=0.01, warmup=200):
+        self.ratio, self.patience, self.alpha, self.warmup = ratio, patience, ema, warmup
+        self.avg, self.n, self.streak, self.onset_step = None, 0, 0, None
+
+    def update(self, value, step):
+        """Feed one loss value; True once the run has diverged."""
+        if not math.isfinite(value):
+            value = float('inf')
+        self.n += 1
+        if self.avg is None:
+            self.avg = value
+            return False
+        if self.n > self.warmup and value > self.ratio * self.avg:
+            if self.streak == 0:
+                self.onset_step = step
+            self.streak += 1
+            return self.streak >= self.patience
+        self.streak, self.onset_step = 0, None
+        self.avg += self.alpha * (value - self.avg)
+        return False
+
+
+class TrainingDiverged(RuntimeError):
+    pass
+
+
 class DACAdapterTrainer:
     def __init__(self, config, dac_model, device='mps'):
         self.config = config
@@ -196,6 +233,14 @@ class DACAdapterTrainer:
         # only on 43-frame SAME-L crops collapsed when fed 21 (78% octave errors).
         # None = off. Validation always uses the full crop.
         self.random_crop_min_s = train_cfg.get('random_crop_min_s', None)
+        # Cosine LR per step instead of per epoch. Per epoch, a 1-epoch run never
+        # decays at all (experiment 7 ran at its peak LR throughout).
+        self.lr_per_step       = train_cfg.get('lr_schedule_per_step', False)
+        # Stop the run when the STFT loss blows up (see DivergenceGuard). None = off.
+        g = train_cfg.get('divergence_guard')
+        self.guard             = DivergenceGuard(**g) if g else None
+        # Mid-epoch checkpoints (checkpoint_step_<N>.pt). 0 = off.
+        self.save_every_steps  = config.get('checkpoint', {}).get('save_every_n_steps', 0)
 
         self.checkpoint_dir = Path(config.get('checkpoint_dir', 'checkpoints/dac_adapter'))
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -343,6 +388,11 @@ class DACAdapterTrainer:
                     continue
 
             self.optimizer.step()
+            if self.lr_per_step:
+                self.scheduler.step()
+
+            if self.guard is not None and do_stft and self.guard.update(stft_loss.item(), self.global_step):
+                self._on_divergence()
 
             total_loss       += loss.item()
             total_recon_loss += recon_loss.item()
@@ -360,6 +410,8 @@ class DACAdapterTrainer:
                 'pitch': f'{pitch_loss.item():.4f}',
             })
             self.global_step += 1
+            if self.save_every_steps and self.global_step % self.save_every_steps == 0:
+                self.save_checkpoint(f'checkpoint_step_{self.global_step}.pt')
             self._log_step({
                 'train/loss':           loss.item(),
                 'train/recon_loss':     recon_loss.item(),
@@ -492,6 +544,11 @@ class DACAdapterTrainer:
         print(f"Magnitude weight: {self.magnitude_weight}")
         print(f"{'='*70}\n")
 
+        if self.lr_per_step:
+            tc = self.config['training']
+            self.scheduler = optim.lr_scheduler.CosineAnnealingLR(
+                self.optimizer, T_max=num_epochs * len(train_loader), eta_min=tc.get('min_lr', 1e-6))
+
         start_epoch = self.epoch
         for epoch in range(start_epoch, start_epoch + num_epochs):
             self.epoch = epoch
@@ -516,7 +573,8 @@ class DACAdapterTrainer:
                 f"src_acc={val_losses['src_probe_acc']*100:.1f}%)"
             )
 
-            self.scheduler.step()
+            if not self.lr_per_step:
+                self.scheduler.step()
 
             if (epoch + 1) % save_every == 0:
                 self.save_checkpoint(f'checkpoint_epoch_{epoch}.pt')
@@ -532,6 +590,23 @@ class DACAdapterTrainer:
     # ------------------------------------------------------------------
     # Checkpointing
     # ------------------------------------------------------------------
+
+    def _on_divergence(self):
+        """Delete step checkpoints saved since the blow-up began, then stop."""
+        # checkpoint_step_N holds the weights after N updates, the ones that
+        # produced the loss at step index N; the drift starts a few steps before
+        # the loss crosses the threshold, hence the margin.
+        onset = self.guard.onset_step
+        cutoff = onset - 100
+        dropped = []
+        for p in self.checkpoint_dir.glob('checkpoint_step_*.pt'):
+            if int(p.stem.rsplit('_', 1)[1]) >= cutoff:
+                p.unlink()
+                dropped.append(p.name)
+        print(f"\nDIVERGED at step {self.global_step}: STFT loss above "
+              f"{self.guard.ratio}x its average ({self.guard.avg:.3f}) since step {onset}. "
+              f"Deleted {sorted(dropped) or 'no'} checkpoints from step {cutoff} on.")
+        raise TrainingDiverged(f'diverged at step {self.global_step} (onset {onset})')
 
     def save_checkpoint(self, filename):
         checkpoint = {

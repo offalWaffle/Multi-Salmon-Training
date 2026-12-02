@@ -30,7 +30,7 @@ sys.path.insert(0, str(project_root))
 
 from src.data.dac_latent_dataset import create_pair_dataloader
 from src.models.codecs import codec_name, load_codec
-from src.training.dac_adapter_trainer import DACAdapterTrainer
+from src.training.dac_adapter_trainer import DACAdapterTrainer, TrainingDiverged
 
 
 def parse_args():
@@ -157,7 +157,11 @@ def main():
         trainer.load_checkpoint(args.resume)
 
     # Train
-    trainer.train(train_loader, val_loader, num_epochs=config['training']['num_epochs'])
+    try:
+        trainer.train(train_loader, val_loader, num_epochs=config['training']['num_epochs'])
+    except TrainingDiverged as e:
+        print(f"\nTraining stopped: {e}. Mid-epoch checkpoints from before the blow-up are kept.")
+        sys.exit(3)
 
     print(f"\nCheckpoints: {trainer.checkpoint_dir}")
     print(f"Best val loss: {trainer.best_val_loss:.4f}")

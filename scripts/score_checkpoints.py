@@ -51,7 +51,10 @@ def checkpoints_in(run_dir):
 
     def key(p):
         m = re.search(r'epoch_(\d+)', p.stem)
-        return (0, int(m.group(1))) if m else (1, p.stem)
+        if m:
+            return (0, int(m.group(1)), '')
+        m = re.search(r'step_(\d+)', p.stem)
+        return (1, int(m.group(1)), '') if m else (2, 0, p.stem)
     return sorted(pts, key=key)
 
 
