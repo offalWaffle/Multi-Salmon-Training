@@ -173,6 +173,9 @@ class DACAdapterTrainer:
         self.magnitude_weight  = train_cfg.get('magnitude_loss_weight', 0.1)
         self.stft_weight       = train_cfg.get('stft_loss_weight', 0.0)      # 0 = off
         self.stft_subbatch     = train_cfg.get('stft_decode_subbatch', 4)    # samples decoded/step
+        # FFT sizes of the multi-res STFT loss. 4096/8192 resolve the bass partials
+        # (27-60 Hz apart), which 512-2048 (21-86 Hz bins) smear together.
+        self.stft_fft_sizes    = tuple(train_cfg.get('stft_fft_sizes', (512, 1024, 2048)))
         # Pitch-stability loss on the same decoded window (see _partial_pitch_loss)
         self.pitch_weight      = train_cfg.get('pitch_stability_weight', 0.0)  # 0 = off
         self.audio_terms       = self.stft_weight > 0 or self.pitch_weight > 0
@@ -243,7 +246,7 @@ class DACAdapterTrainer:
             with torch.no_grad():
                 tgt = codec.decode(tgt_latent[:n])[:, 0][:, a * hop:(a + w) * hop]
         zero = pred.new_zeros(())
-        stft = _multires_stft_loss(pred, tgt) if self.stft_weight > 0 else zero
+        stft = _multires_stft_loss(pred, tgt, self.stft_fft_sizes) if self.stft_weight > 0 else zero
         pitch = (_partial_pitch_loss(pred, tgt, tgt_midi[:n], sr=codec.sample_rate)
                  if self.pitch_weight > 0 and tgt_midi is not None else zero)
         return stft, pitch
