@@ -46,6 +46,21 @@ Metric guide (lower |value| is better for all):
                          from per-partial peak tracking (warble / wow; needs target_hz)
     wobble_excess_cents  pitch_wobble_cents of pred minus that of the reference
                          (real strings beat a little, so ~1 cent is normal)
+
+Tail metrics (from TAIL_START_S = 1 s to the end; NaN if under 0.5 s of tail, or if
+the reference's tail is down in its noise floor, > 60 dB under its peak frame). The
+whole-note metrics above are dominated by the attack, and the -60 dB floor of
+mrstft_audible hides most of a decay, so faults that only appear as the note dies
+away need their own window:
+    tail_interpartial_excess_db  interpartial_excess_db over the tail (hiss / grain
+                         filling in between the partials as the note decays)
+    tail_flutter_excess_db   loudness wobble at 6-40 Hz in the tail (detrended dB
+                         envelope, RMS), pred minus ref, dB. Catches frame-rate
+                         pumping, e.g. SAME-L's 10.8 Hz latent frames. Slow string
+                         beating (< 6 Hz) is excluded
+    tail_spectral_err    log-spectral error in the tail with a per-FRAME floor (bins
+                         > 50 dB under that frame's peak ignored), so quiet tail frames
+                         are judged against their own level, not the attack's
 """
 
 import numpy as np
@@ -378,6 +393,63 @@ def harmonic_metrics(pred, ref, sr, f0_hz):
     return out
 
 
+TAIL_START_S = 1.0
+
+
+def _tail_window(ref, sr, start_s=TAIL_START_S, min_s=0.5, floor_db=60.0):
+    """(start, end) of the tail in seconds, or None if too short / at the noise floor."""
+    end_s = len(ref) / sr - 0.05
+    if end_s - start_s < min_s:
+        return None
+    fd = frame_db(ref)
+    tail = fd[int(start_s * sr / 512):int(end_s * sr / 512)]
+    if not len(tail) or np.median(tail) < fd.max() - floor_db:
+        return None
+    return start_s, end_s
+
+
+def envelope_flutter_db(x, sr, start_s, end_s, band_hz=(6.0, 40.0), frame=1024, hop=128):
+    """RMS (dB) of the loudness envelope's 6-40 Hz wobble over start_s..end_s."""
+    seg = np.asarray(x[int(start_s * sr):int(end_s * sr)], dtype=np.float64)
+    env = frame_db(seg, frame, hop)
+    t = np.arange(len(env))
+    if len(env) < 16:
+        return float('nan')
+    env = env - np.polyval(np.polyfit(t, env, 2), t)           # remove the decay curve
+    F = np.fft.rfft(env * np.hanning(len(env)))
+    f = np.fft.rfftfreq(len(env), hop / sr)
+    F[(f < band_hz[0]) | (f > band_hz[1])] = 0.0
+    wob = np.fft.irfft(F, len(env))
+    return float(np.sqrt(np.mean(wob ** 2)) / np.sqrt(np.mean(np.hanning(len(env)) ** 2)))
+
+
+def local_spectral_err(pred, ref, n_fft=2048, hop=512, floor_db=50.0):
+    """Mean |log10 magnitude| error, each frame floored at its own peak - floor_db."""
+    P, R = _stft_mag(pred, n_fft, hop), _stft_mag(ref, n_fft, hop)
+    n = min(len(P), len(R))
+    lp, lr = 20 * np.log10(P[:n] + EPS), 20 * np.log10(R[:n] + EPS)
+    fl = np.maximum(lr.max(axis=1, keepdims=True), lp.max(axis=1, keepdims=True)) - floor_db
+    keep = (lr > fl) | (lp > fl)
+    err = np.abs(np.maximum(lp, fl) - np.maximum(lr, fl))
+    return float(err[keep].mean() / 20.0) if keep.any() else float('nan')
+
+
+def tail_metrics(pred, ref, sr, f0_hz):
+    """Metrics of the decaying tail (see the module docstring)."""
+    nan = float('nan')
+    out = dict(tail_interpartial_excess_db=nan, tail_flutter_excess_db=nan, tail_spectral_err=nan)
+    w = _tail_window(ref, sr)
+    if w is None:
+        return out
+    a, b = w
+    hp, hr = harmonic_structure(pred, sr, f0_hz, a, b), harmonic_structure(ref, sr, f0_hz, a, b)
+    out['tail_interpartial_excess_db'] = hp['quarter_db'] - hr['quarter_db']
+    out['tail_flutter_excess_db'] = envelope_flutter_db(pred, sr, a, b) - envelope_flutter_db(ref, sr, a, b)
+    sl = slice(int(a * sr), int(b * sr))
+    out['tail_spectral_err'] = local_spectral_err(pred[sl], ref[sl])
+    return out
+
+
 def compare(pred, ref, sr, target_hz=None):
     """All metrics for one (prediction, reference) pair."""
     pred, ref = _align(pred, ref)
@@ -401,6 +473,7 @@ def compare(pred, ref, sr, target_hz=None):
         pyin_cents = 1200.0 * np.log2(fp / fr) if both else float('nan')
         out['octave_error_pyin'] = float(abs(pyin_cents) > 600.0) if both else float('nan')
         out.update(harmonic_metrics(p, ref, sr, target_hz))
+        out.update(tail_metrics(p, ref, sr, target_hz))
         # High notes keep only a few partials below Nyquist, so the spectral
         # cross-correlation can lock partial k onto k+1 (e.g. 5:4 = 386 cents).
         # pYIN is coarser (10-cent bins) but can't make that mistake: if the two

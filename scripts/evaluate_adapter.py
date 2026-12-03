@@ -75,7 +75,8 @@ REGISTERS = [('low 21-47', 21, 47), ('mid 48-71', 48, 71), ('high 72-108', 72, 1
 INTERVALS = [('0', 0, 0), ('1-2', 1, 2), ('3-7', 3, 7), ('8-12', 8, 12), ('13-24', 13, 24), ('25+', 25, 200)]
 HEADLINE = ['pitch_abs_cents', 'wrong_note', 'octave_error', 'mrstft', 'mrstft_audible', 'hf_ratio_err_db',
             'centroid_err_cents', 'envelope_err_db', 'decay_rate_err_db_s', 'sub_f0_excess_db',
-            'interpartial_excess_db', 'subharmonic_excess_db', 'wobble_excess_cents', 'level_err_db']
+            'interpartial_excess_db', 'subharmonic_excess_db', 'tail_interpartial_excess_db',
+            'tail_flutter_excess_db', 'tail_spectral_err', 'wobble_excess_cents', 'level_err_db']
 
 
 def midi_name(m):
@@ -276,6 +277,7 @@ LEGEND = """Metrics (mean; lower |value| is better). All but level_err_db are le
 - sub_f0_excess_db: extra energy below 0.8 x f0 (positive = spurious low tone / hum).
 - interpartial_excess_db: broadband energy between the partials vs the real note (positive = hiss / roughness).  subharmonic_excess_db: a sub-octave tone midway between partials, beyond that noise (positive = growl).
 - wobble_excess_cents: pitch warble (RMS cents, detrended, per-partial tracking) minus the real note's.
+- tail_*: the decaying tail only, 1 s to the end (blank if under 0.5 s, or the real note has decayed into its noise floor). tail_interpartial_excess_db: hiss / grain between partials as the note dies away.  tail_flutter_excess_db: 6-40 Hz loudness wobble vs the real note, dB (frame-rate pumping, e.g. SAME-L's 10.8 Hz).  tail_spectral_err: log-spectral error with each frame judged against its own level.
 codec_ceiling = codec round trip of the real target (the best an adapter in that latent space can do). resample = naive sampler stretch."""
 
 

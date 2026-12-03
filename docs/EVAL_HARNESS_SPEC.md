@@ -109,6 +109,9 @@ Lower |value| is better.
 | `octave_error_pyin` | the previous check: pYIN median f0 (16 kHz, search 1/2.2×–2.2× target) > 600 cents from the reference's. Kept in `per_item.csv` only: it false-alarms above ~note 100 (few partials survive 16 kHz) and on notes with weak odd partials (G1/G♯1, odd −9 dB). On the experiment-5 listen set it flagged 12% of SAME-L codec round trips | — |
 | `interpartial_excess_db` | power at the 1/4 and 3/4 points between neighbouring partials vs the partials, pred minus ref, dB (same analysis as `octave_error`) | Hiss / roughness between partials |
 | `subharmonic_excess_db` | (midpoint minus 1/4-point level) of pred minus that of ref: a sub-octave series f0/2, 3f0/2, … standing above the broadband noise | Growl / octave-down tone |
+| `tail_interpartial_excess_db` | `interpartial_excess_db` over the tail, 1 s to the end. NaN if the tail is under 0.5 s or the reference's tail median frame is > 60 dB under its peak frame (decayed into the noise floor). The whole-note metrics are dominated by the attack, and `mrstft_audible`'s −60 dB floor hides most of a decay | Hiss / grain filling in as the note dies away |
+| `tail_flutter_excess_db` | RMS of the 6–40 Hz band of the detrended (quadratic) dB loudness envelope over the tail (1024-sample frames, hop 128), pred minus ref, dB. String beating below 6 Hz is excluded | Frame-rate pumping (SAME-L: 10.8 Hz) |
+| `tail_spectral_err` | mean \|log10 magnitude\| error over the tail, FFT 2048, each frame floored at its own peak − 50 dB, so quiet frames are judged against their own level | Any tail fault |
 | `mrstft` | mean over FFT 512/1024/2048/4096 of spectral convergence + log-magnitude L1 (floor −100 dB re peak) | Overall spectral distance |
 | `hf_ratio_err_db` | difference in energy share above 4 kHz | Low-pass blur (negative = duller) |
 | `centroid_err_cents` | energy-weighted mean spectral centroid ratio | Brightness |

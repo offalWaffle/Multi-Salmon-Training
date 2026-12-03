@@ -27,7 +27,8 @@ sys.path.insert(0, str(project_root))
 
 from src.eval import metrics as M
 
-COLS = ['mrstft_audible', 'interpartial_excess_db', 'subharmonic_excess_db',
+COLS = ['mrstft_audible', 'interpartial_excess_db', 'subharmonic_excess_db', 'tail_interpartial_excess_db',
+        'tail_flutter_excess_db', 'tail_spectral_err',
         'octave_error', 'octave_error_pyin', 'sub_f0_excess_db', 'wobble_excess_cents']
 
 
@@ -67,7 +68,7 @@ def main():
         agg = {c: ('mean' if c.startswith('octave') else 'median') for c in COLS}
         print(df.groupby('system')[COLS].agg(agg).round(2).to_string())
         print()
-        print(df.groupby(['system', 'register'], observed=True)[COLS[:3]].median().round(1).unstack().to_string())
+        print(df.groupby(['system', 'register'], observed=True)[COLS[:5]].median().round(1).unstack().to_string())
 
 
 if __name__ == '__main__':

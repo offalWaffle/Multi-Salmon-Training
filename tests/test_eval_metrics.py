@@ -152,6 +152,48 @@ class TestMetrics(unittest.TestCase):
             self.assertGreater(m['subharmonic_excess_db'], 10.0, f'f0={f0}')
             self.assertEqual(m['octave_error'], 0.0, f'f0={f0}: too weak to change the pitch')
 
+    # --- tail: noise and flutter that only appear as the note decays ---
+
+    @staticmethod
+    def _long(f0, dur=4.0, tau=1.2, seed=0):
+        return TestMetrics._floor(tone(f0, dur=dur, tau=tau), db=-90.0, seed=seed)
+
+    def test_tail_identical_is_zero(self):
+        x = self._long(220.0)
+        m = M.compare(x, x, SR, target_hz=220.0)
+        for k in ('tail_interpartial_excess_db', 'tail_flutter_excess_db', 'tail_spectral_err'):
+            self.assertAlmostEqual(m[k], 0.0, places=6, msg=k)
+
+    def test_tail_noise_detected(self):
+        for f0 in (65.4, 440.0, 1760.0):
+            ref = self._long(f0)
+            # constant noise ~55 dB under the peak fills the gaps between partials
+            # once the note has decayed
+            rng = np.random.default_rng(3)
+            noisy = ref + 10 ** (-55 / 20) * np.abs(ref).max() * rng.standard_normal(len(ref))
+            m = M.compare(noisy, ref, SR, target_hz=f0)
+            self.assertGreater(m['tail_interpartial_excess_db'], 10.0, f'f0={f0}')
+            self.assertGreater(m['tail_spectral_err'], 0.05, f'f0={f0}')
+            same = M.compare(self._long(f0, seed=1), ref, SR, target_hz=f0)
+            self.assertLess(abs(same['tail_interpartial_excess_db']), 3.0, f'f0={f0}')
+
+    def test_tail_flutter_detected_slow_beating_ignored(self):
+        ref = self._long(262.0)
+        t = np.arange(len(ref)) / SR
+        def am(f_mod, depth_db):
+            g = 10 ** (depth_db / 20 * np.sin(2 * np.pi * f_mod * t))
+            return ref * g
+        self.assertGreater(M.compare(am(10.77, 1.5), ref, SR, target_hz=262.0)['tail_flutter_excess_db'], 0.5)
+        self.assertLess(abs(M.compare(am(1.5, 1.5), ref, SR, target_hz=262.0)['tail_flutter_excess_db']), 0.2)
+        self.assertLess(abs(M.compare(self._long(262.0, seed=1), ref, SR, target_hz=262.0)['tail_flutter_excess_db']), 0.2)
+
+    def test_tail_nan_when_short_or_decayed(self):
+        short = self._long(440.0, dur=1.3)
+        self.assertTrue(np.isnan(M.compare(short, short, SR, target_hz=440.0)['tail_interpartial_excess_db']))
+        gone = self._floor(tone(440.0, dur=4.0, tau=0.05), db=-90.0)    # ~ -87 dB/s: in the floor by 1 s
+        m = M.compare(self._floor(tone(440.0, dur=4.0, tau=0.05), db=-90.0, seed=1), gone, SR, target_hz=440.0)
+        self.assertTrue(np.isnan(m['tail_flutter_excess_db']))
+
 
 if __name__ == '__main__':
     unittest.main()
