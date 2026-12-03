@@ -68,6 +68,11 @@ def main():
                     help='sub_f0_excess_db above this counts as a hum (hum_share column; informational)')
     ap.add_argument('--max-src-gap', type=float, default=0.15,
                     help='Not selected if worst-source audible MR-STFT exceeds the mean by more than this')
+    ap.add_argument('--rank-by', default='mrstft_aud',
+                    help='Ranking column, e.g. tail_spec (lower is better). Default: mrstft_aud')
+    ap.add_argument('--max-aud-loss', type=float, default=0.02,
+                    help='With --rank-by other than mrstft_aud: only checkpoints within this of the '
+                         'best mrstft_aud are eligible, so the attack does not get worse')
     ap.add_argument('--batch-size', type=int, default=4, help='Decode batch (memory)')
     ap.add_argument('--out-dir', default=None)
     ap.add_argument('--device', default=None)
@@ -138,9 +143,13 @@ def main():
         key = f'model:{p.parent.name}/{p.stem}'
         epochs[key], val[key] = ck.get('epoch'), ck.get('best_val_loss')
     t.insert(0, 'epoch', [epochs.get(s) for s in t.index])
-    t = t.sort_values('mrstft_aud')
+    if args.rank_by not in t:
+        sys.exit(f'--rank-by {args.rank_by}: no such column ({", ".join(t.columns)})')
+    t = t.sort_values(args.rank_by)
 
     ok = t[t['worst_src_aud'] - t['mrstft_aud'] <= args.max_src_gap]
+    if args.rank_by != 'mrstft_aud':
+        ok = ok[ok['mrstft_aud'] <= t['mrstft_aud'].min() + args.max_aud_loss]
     pick = (ok if len(ok) else t).index[0]
     path = next(p for p in ckpts if f'model:{p.parent.name}/{p.stem}' == pick)
 
@@ -160,7 +169,9 @@ def main():
     md = '\n'.join([
         f'# Checkpoint scan: {names}', '',
         f'Sources {args.source_midis}, every {args.target_step} keys, identity items excluded. '
-        f'Sorted by mean audible MR-STFT (bins > 60 dB below the reference peak ignored; plain mrstft alongside). hum_share = items with sub_f0_excess_db > {args.hum_db} dB '
+        + (f'Sorted by {args.rank_by}; eligible: mrstft_aud within {args.max_aud_loss} of the best. '
+           if args.rank_by != 'mrstft_aud' else '') +
+        f'mrstft_aud = mean audible MR-STFT (bins > 60 dB below the reference peak ignored; plain mrstft alongside). hum_share = items with sub_f0_excess_db > {args.hum_db} dB '
         f'(informational). wobble_c = median pitch-warble excess over the real note, cents. interpart_db / subharm_db = median noise between partials / sub-octave tone vs the real note, dB. tail_ip_db / tail_flut_db / tail_spec = the same noise, 6-40 Hz loudness flutter (dB) and per-frame spectral error over the tail (1 s to the end of the scored window: 1-3.95 s for 4 s SAME-L runs, 1-1.95 s for 2 s DAC runs). Not selected: worst source > mean + {args.max_src_gap}.', '',
         *lines, '', f'Selected: `{path}`', ''])
     (out_dir / 'ranking.md').write_text(md)

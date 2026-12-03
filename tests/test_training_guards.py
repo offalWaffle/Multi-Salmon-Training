@@ -7,7 +7,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from src.training.dac_adapter_trainer import DACAdapterTrainer, DivergenceGuard, TrainingDiverged, _multires_stft_loss
+from src.training.dac_adapter_trainer import (DACAdapterTrainer, DivergenceGuard, TrainingDiverged,
+                                              _envelope_loss, _multires_stft_loss, _tail_stft_loss)
 
 
 def feed(guard, values, start=0):
@@ -115,6 +116,49 @@ class TestSTFTWeights(unittest.TestCase):
         self.assertAlmostEqual(float(_multires_stft_loss(a, b, sizes, weights=w)),
                                np.dot(w, terms) / sum(w), places=4)
         self.assertEqual(float(_multires_stft_loss(a, a, sizes, weights=w)), 0.0)
+
+
+class TestTailLosses(unittest.TestCase):
+    @staticmethod
+    def note(f0=220.0, dur=3.0, tau=0.5, sr=44100):
+        t = torch.arange(int(dur * sr)) / sr
+        x = sum(torch.sin(2 * np.pi * k * f0 * t) / k for k in range(1, 9))
+        return (x * torch.exp(-t / tau))[None]
+
+    def test_zero_on_identical_and_gradients_finite(self):
+        x = self.note()
+        self.assertLess(float(_tail_stft_loss(x, x)), 1e-3)
+        self.assertEqual(float(_envelope_loss(x, x)), 0.0)
+        p = (x + 1e-3 * torch.randn_like(x)).requires_grad_(True)
+        (_tail_stft_loss(p, x) + _envelope_loss(p, x)).backward()
+        self.assertTrue(torch.isfinite(p.grad).all())
+
+    def test_tail_noise_raises_loss_monotonically(self):
+        # (How it compares with the global loss is checked on real recordings, not
+        # here: a synthetic tone's perfectly silent floor misleads the global
+        # loss's absolute log floor.)
+        x = self.note()
+        g = torch.Generator().manual_seed(0)
+        ref = x + 1e-5 * torch.randn(x.shape, generator=g)           # a recording's noise floor
+        vals = []
+        for lvl in (0.0, 3e-3, 1e-2, 3e-2):
+            y = ref.clone()
+            y[..., int(1.5 * 44100):] += lvl * torch.randn(int(1.5 * 44100), generator=g)
+            vals.append(float(_tail_stft_loss(y, ref)))
+        self.assertEqual(vals, sorted(vals))
+        self.assertGreater(vals[-1], 10 * max(vals[0], 1e-3))
+
+    def test_envelope_catches_flutter(self):
+        x = self.note()
+        t = torch.arange(x.shape[-1]) / 44100
+        flut = x * 10 ** (1.0 / 20 * torch.sin(2 * np.pi * 10.77 * t))
+        self.assertGreater(float(_envelope_loss(flut, x)), 0.01)
+
+    def test_near_silent_frames_excluded(self):
+        # after the damper the target is ~-90 dB; garbage there must not dominate
+        x = self.note(tau=0.15)                                     # -58 dB/s: in the floor by ~1.2 s
+        y = x.clone(); y[..., int(2.0 * 44100):] += 1e-6 * torch.randn(int(1.0 * 44100))
+        self.assertLess(float(_tail_stft_loss(y, x)), 0.05)
 
 
 if __name__ == '__main__':

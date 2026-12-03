@@ -88,6 +88,61 @@ def _multires_stft_loss(pred_audio, tgt_audio, fft_sizes=(512, 1024, 2048), eps=
     return total / sum(weights)
 
 
+def _tail_stft_loss(pred_audio, tgt_audio, fft_sizes=(512, 1024, 2048), weights=None,
+                    frame_floor_db=50.0, clip_floor_db=60.0, eps=1e-7):
+    """Multi-res STFT loss with every frame judged against its own level.
+
+    The plain loss (_multires_stft_loss) is a global spectral convergence plus a
+    log-magnitude L1 floored at an absolute eps, so the loud attack dominates it
+    and a decaying tail 30-60 dB down gets almost no gradient; SAME-L adapters
+    were left with +28 dB of noise between partials in the tail. Here, per frame:
+      - spectral convergence ||S_t - P_t|| / ||S_t||, and
+      - log-magnitude L1 (log10 units) with both spectra floored at that frame's
+        target peak - frame_floor_db (bins below it in both cost nothing),
+    averaged over frames whose target level is within clip_floor_db of the clip's
+    loudest frame, so the near-silence after the damper doesn't take over.
+    Floors come from the target only, so the prediction can't move them.
+    Mirrors the tail_spectral_err eval metric.
+    """
+    if pred_audio.dim() == 3:
+        pred_audio, tgt_audio = pred_audio.squeeze(1), tgt_audio.squeeze(1)
+    if weights is None:
+        weights = [1.0] * len(fft_sizes)
+    total = 0.0
+    for n_fft, w_k in zip(fft_sizes, weights):
+        hop = n_fft // 4
+        win = torch.hann_window(n_fft, device=pred_audio.device)
+        P = torch.stft(pred_audio.float(), n_fft=n_fft, hop_length=hop, window=win, return_complex=True).abs()
+        S = torch.stft(tgt_audio.float(), n_fft=n_fft, hop_length=hop, window=win, return_complex=True).abs()
+        # [N, bins, frames]
+        e_t = (S ** 2).sum(1)                                            # target frame energy
+        e_db = 10 * torch.log10(e_t + eps)
+        valid = (e_db > e_db.amax(-1, keepdim=True) - clip_floor_db).float()   # [N, frames]
+        sc = torch.sqrt(((S - P) ** 2).sum(1) + eps) / torch.sqrt(e_t + eps)
+        lp, lt = 20 * torch.log10(P + eps), 20 * torch.log10(S + eps)
+        fl = (lt.amax(1, keepdim=True) - frame_floor_db).detach()        # per-frame floor, from target
+        active = ((lt > fl) | (lp > fl)).float()
+        err = (torch.maximum(lp, fl) - torch.maximum(lt, fl)).abs() / 20.0
+        lm = (err * active).sum(1) / active.sum(1).clamp_min(1.0)         # [N, frames]
+        per_frame = sc.clamp_max(10.0) + lm                               # cap a single wild frame
+        total = total + w_k * (per_frame * valid).sum() / valid.sum().clamp_min(1.0)
+    return total / sum(weights)
+
+
+def _envelope_loss(pred_audio, tgt_audio, frame=1024, hop=256, clip_floor_db=60.0, eps=1e-7):
+    """L1 between dB loudness envelopes (log10 units), over frames within
+    clip_floor_db of the target's loudest frame. Penalises level errors and
+    frame-rate pumping in the decay (SAME-L latents are 10.8 Hz)."""
+    if pred_audio.dim() == 3:
+        pred_audio, tgt_audio = pred_audio.squeeze(1), tgt_audio.squeeze(1)
+    def env(x):
+        f = x.float().unfold(-1, frame, hop)                              # [N, frames, frame]
+        return 10 * torch.log10((f ** 2).mean(-1) + eps)
+    ep, et = env(pred_audio), env(tgt_audio)
+    valid = (et > et.amax(-1, keepdim=True) - clip_floor_db).float()
+    return ((ep - et).abs() / 20.0 * valid).sum() / valid.sum().clamp_min(1.0)
+
+
 def _partial_pitch_loss(pred_audio, tgt_audio, tgt_midi, sr=44100, max_partials=10,
                         fmax=6000.0, floor_db=30.0, hop=256, scale_cents=10.0, eps=1e-8):
     """Frame-by-frame pitch-stability loss (differentiable).
@@ -221,6 +276,10 @@ class DACAdapterTrainer:
         # Optional weight per FFT size (weighted mean): >1 on 4096/8192 leans the
         # loss toward the bass, where the long FFTs are the only ones resolving partials.
         self.stft_fft_weights  = train_cfg.get('stft_fft_weights', None)
+        # Tail-aware audio terms, added to the STFT term (see _tail_stft_loss and
+        # _envelope_loss). 0 = off.
+        self.tail_stft_weight  = train_cfg.get('tail_stft_weight', 0.0)
+        self.envelope_weight   = train_cfg.get('envelope_loss_weight', 0.0)
         # Pitch-stability loss on the same decoded window (see _partial_pitch_loss)
         self.pitch_weight      = train_cfg.get('pitch_stability_weight', 0.0)  # 0 = off
         self.audio_terms       = self.stft_weight > 0 or self.pitch_weight > 0
@@ -300,6 +359,11 @@ class DACAdapterTrainer:
                 tgt = codec.decode(tgt_latent[:n])[:, 0][:, a * hop:(a + w) * hop]
         zero = pred.new_zeros(())
         stft = _multires_stft_loss(pred, tgt, self.stft_fft_sizes, weights=self.stft_fft_weights) if self.stft_weight > 0 else zero
+        if self.stft_weight > 0 and self.tail_stft_weight > 0:
+            stft = stft + self.tail_stft_weight * _tail_stft_loss(pred, tgt, self.stft_fft_sizes,
+                                                                  weights=self.stft_fft_weights)
+        if self.stft_weight > 0 and self.envelope_weight > 0:
+            stft = stft + self.envelope_weight * _envelope_loss(pred, tgt)
         pitch = (_partial_pitch_loss(pred, tgt, tgt_midi[:n], sr=codec.sample_rate)
                  if self.pitch_weight > 0 and tgt_midi is not None else zero)
         return stft, pitch
