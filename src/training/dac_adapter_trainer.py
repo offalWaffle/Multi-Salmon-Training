@@ -55,7 +55,7 @@ def _recon_loss(z_modified, z_target, magnitude_weight=0.1, tail_weighting=False
     return recon, direction_loss, magnitude_loss
 
 
-def _multires_stft_loss(pred_audio, tgt_audio, fft_sizes=(512, 1024, 2048), eps=1e-7):
+def _multires_stft_loss(pred_audio, tgt_audio, fft_sizes=(512, 1024, 2048), eps=1e-7, weights=None):
     """Multi-resolution STFT loss: spectral convergence + log-magnitude L1.
 
     Operates on decoded audio, so it penalises the high-frequency spectral
@@ -64,13 +64,18 @@ def _multires_stft_loss(pred_audio, tgt_audio, fft_sizes=(512, 1024, 2048), eps=
 
     Args:
         pred_audio, tgt_audio: [N, samples] or [N, 1, samples]
+        weights: optional weight per FFT size; the result is the weighted mean,
+            so the overall scale stays that of the plain mean (None = equal).
     """
     if pred_audio.dim() == 3:
         pred_audio = pred_audio.squeeze(1)
         tgt_audio  = tgt_audio.squeeze(1)
 
+    if weights is None:
+        weights = [1.0] * len(fft_sizes)
+    assert len(weights) == len(fft_sizes), 'one weight per FFT size'
     total = 0.0
-    for n_fft in fft_sizes:
+    for n_fft, w_k in zip(fft_sizes, weights):
         hop = n_fft // 4
         win = torch.hann_window(n_fft, device=pred_audio.device)
         S_pred = torch.stft(pred_audio, n_fft=n_fft, hop_length=hop, win_length=n_fft,
@@ -79,8 +84,8 @@ def _multires_stft_loss(pred_audio, tgt_audio, fft_sizes=(512, 1024, 2048), eps=
                             window=win, return_complex=True).abs()
         spectral_conv = torch.norm(S_tgt - S_pred, p='fro') / (torch.norm(S_tgt, p='fro') + eps)
         log_mag       = F.l1_loss(torch.log(S_pred + eps), torch.log(S_tgt + eps))
-        total = total + spectral_conv + log_mag
-    return total / len(fft_sizes)
+        total = total + w_k * (spectral_conv + log_mag)
+    return total / sum(weights)
 
 
 def _partial_pitch_loss(pred_audio, tgt_audio, tgt_midi, sr=44100, max_partials=10,
@@ -213,6 +218,9 @@ class DACAdapterTrainer:
         # FFT sizes of the multi-res STFT loss. 4096/8192 resolve the bass partials
         # (27-60 Hz apart), which 512-2048 (21-86 Hz bins) smear together.
         self.stft_fft_sizes    = tuple(train_cfg.get('stft_fft_sizes', (512, 1024, 2048)))
+        # Optional weight per FFT size (weighted mean): >1 on 4096/8192 leans the
+        # loss toward the bass, where the long FFTs are the only ones resolving partials.
+        self.stft_fft_weights  = train_cfg.get('stft_fft_weights', None)
         # Pitch-stability loss on the same decoded window (see _partial_pitch_loss)
         self.pitch_weight      = train_cfg.get('pitch_stability_weight', 0.0)  # 0 = off
         self.audio_terms       = self.stft_weight > 0 or self.pitch_weight > 0
@@ -291,7 +299,7 @@ class DACAdapterTrainer:
             with torch.no_grad():
                 tgt = codec.decode(tgt_latent[:n])[:, 0][:, a * hop:(a + w) * hop]
         zero = pred.new_zeros(())
-        stft = _multires_stft_loss(pred, tgt, self.stft_fft_sizes) if self.stft_weight > 0 else zero
+        stft = _multires_stft_loss(pred, tgt, self.stft_fft_sizes, weights=self.stft_fft_weights) if self.stft_weight > 0 else zero
         pitch = (_partial_pitch_loss(pred, tgt, tgt_midi[:n], sr=codec.sample_rate)
                  if self.pitch_weight > 0 and tgt_midi is not None else zero)
         return stft, pitch

@@ -1,0 +1,62 @@
+# Experiment 9: a second epoch of experiment 8 (STFT every step on 8 samples, FFT sizes to
+# 8192, LR 3e-5 per-step cosine, divergence guard, checkpoint every 1000 steps), from its
+# best, with the 4096/8192 STFT terms weighted 2x (weighted mean, same overall scale) to lean
+# on the bass: noise between partials there is +17.6 dB vs +3.1 treble.
+# Run by cloud/same_experiment9.sh with --init-from checkpoints/quick_same_4s_long_w768_stft4/checkpoint_epoch_0.pt
+model:
+  inner_dim: 768
+  num_residual_blocks: 6
+  pitch_embed_dim: 256
+  codec: same-l
+  dac_latent_dim: 256
+  dac_model_type: "44khz"  # unused for SAME
+
+audio:
+  sample_rate: 44100
+  duration: 4.0  # whole note, every batch
+
+training:
+  batch_size: 16  # DAC decoder removed from gradient path; memory is now latent-only
+  learning_rate: 3.0e-5
+  lr_schedule_per_step: true  # cosine over all steps (3e-5 -> 1e-6)
+  divergence_guard: {ratio: 2.0, patience: 50, ema: 0.01, warmup: 200}  # stop if STFT loss > 2x its average for 50 steps
+  min_lr: 1.0e-6
+  num_epochs: 1
+  reconstruction_weight: 1.0
+  gradient_clip: 1.0
+  pitch_probe_weight: 0.0   # auxiliary pitch classification loss weight
+  magnitude_loss_weight: 0.1  # weight on log-magnitude term relative to cosine direction
+  # Multi-res STFT loss on a decoded sub-batch — restores HF detail the latent
+  # loss is blind to (fixes the low-pass blur in translated notes). Puts the DAC
+  # decoder back in the gradient path for stft_decode_subbatch samples/step
+  # (SAME-L: ~7 GB peak at 4). CUDA only. Set weight 0 to disable.
+  stft_loss_weight: 1.0
+  stft_decode_subbatch: 8   # pipeline falls back to 6 on CUDA OOM
+  stft_window_s: null         # decode the full 43-frame (4 s) crop
+  stft_every_n_steps: 1
+  stft_fft_sizes: [512, 1024, 2048, 4096, 8192]
+  stft_fft_weights: [1, 1, 1, 2, 2]   # bass: only 4096/8192 resolve partials below ~100 Hz
+  stft_cache_target: true     # target audio decoded once at start, not every step
+  # Weight per-frame cosine-direction loss by target magnitude so near-silent
+  # decay frames (ill-defined direction) stop fitting noise → fixes tail buzz.
+  direction_tail_weighting: false
+
+midi_offset: 21  # MIDI note 21 (A0) = class 0 for the pitch probe
+
+adversarial:
+  enabled: false
+
+data:
+  latent_dir: data/same_l_latents
+  audio_dir: data/vst_piano
+  num_workers: 4   # 12 -> 18 it/s on a vast.ai 3090 (8 no faster). Linux only: macOS spawns workers that each copy the latent cache
+  pin_memory: false
+  include_identity_pairs: true   # add src==tgt "do nothing" pairs so injector sees identity
+  identity_ratio: 0.1            # ~10% of pairs are identity
+
+checkpoint:
+  save_every_n_epochs: 1
+  save_every_n_steps: 1000
+
+checkpoint_dir: checkpoints/quick
+log_dir: logs/quick

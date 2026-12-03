@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from src.training.dac_adapter_trainer import DACAdapterTrainer, DivergenceGuard, TrainingDiverged
+from src.training.dac_adapter_trainer import DACAdapterTrainer, DivergenceGuard, TrainingDiverged, _multires_stft_loss
 
 
 def feed(guard, values, start=0):
@@ -102,6 +102,19 @@ class TestTrainerWiring(unittest.TestCase):
                 t._on_divergence()
             self.assertEqual(sorted(p.name for p in ck.glob('*.pt')),
                              ['checkpoint_step_100.pt', 'checkpoint_step_200.pt'])
+
+
+class TestSTFTWeights(unittest.TestCase):
+    def test_weighted_mean(self):
+        g = torch.Generator().manual_seed(0)
+        a, b = torch.randn(2, 44100, generator=g), torch.randn(2, 44100, generator=g)
+        sizes = (512, 1024, 2048, 4096, 8192)
+        terms = [float(_multires_stft_loss(a, b, (n,))) for n in sizes]
+        self.assertAlmostEqual(float(_multires_stft_loss(a, b, sizes)), np.mean(terms), places=4)
+        w = [1, 1, 1, 2, 2]
+        self.assertAlmostEqual(float(_multires_stft_loss(a, b, sizes, weights=w)),
+                               np.dot(w, terms) / sum(w), places=4)
+        self.assertEqual(float(_multires_stft_loss(a, a, sizes, weights=w)), 0.0)
 
 
 if __name__ == '__main__':
